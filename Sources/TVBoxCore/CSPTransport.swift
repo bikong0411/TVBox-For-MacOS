@@ -9,9 +9,14 @@ public enum CSPCommand: String, Codable, Sendable {
 /// in the application process or mixing subscriptions' spider sessions.
 public protocol CSPTransport: Sendable {
     func invoke(site: Site, command: CSPCommand, arguments: [String: String]) async throws -> Data
+    func invokeForSearch(site: Site, command: CSPCommand, arguments: [String: String]) async throws -> Data
     func playback(site: Site, arguments: [String: String]) async throws -> CSPPlayback
 }
 public extension CSPTransport {
+    func invokeForSearch(site: Site, command: CSPCommand, arguments: [String: String]) async throws -> Data {
+        try await invoke(site: site, command: command, arguments: arguments)
+    }
+
     func playback(site: Site, arguments: [String: String]) async throws -> CSPPlayback {
         try CSPPlayback(data: await invoke(site: site, command: .player, arguments: arguments), headers: site.headers)
     }

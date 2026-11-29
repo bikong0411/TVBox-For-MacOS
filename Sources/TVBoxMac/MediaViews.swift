@@ -7,75 +7,247 @@ struct DetailView: View {
     @Environment(\.dismiss) var dismiss
     let selection: DetailSelection
     @State private var video: Video
-    @State private var loading = true
+    @State private var loading: Bool
     @State private var error: String?
     @State private var lineID = ""
-    init(selection: DetailSelection) { self.selection = selection; _video = State(initialValue: selection.video) }
-    var line: PlayLine? { video.lines.first { $0.id == lineID } ?? video.lines.first }
+    @State private var loadAttempt = 0
+    @State private var synopsis: String
+    @State private var synopsisExpanded = false
+    @State private var episodeGroups: [TitleDetailPresentation.EpisodeGroup]
+    @State private var versionPicker: TitleDetailPresentation.EpisodeGroup.ID?
+
+    init(selection: DetailSelection) {
+        self.selection = selection
+        _video = State(initialValue: selection.video)
+        _loading = State(initialValue: selection.video.lines.isEmpty && selection.site != nil)
+        _synopsis = State(initialValue: TitleDetailPresentation.synopsis(selection.video.summary))
+        _episodeGroups = State(initialValue: TitleDetailPresentation.episodeGroups(selection.video.lines.first?.episodes ?? []))
+    }
+
+    private var line: PlayLine? { video.lines.first { $0.id == lineID } ?? video.lines.first }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack { Text(L10n.text("影片详情")).font(.system(size: 12)).foregroundStyle(Theme.muted); Spacer(); Button { dismiss() } label: { Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundStyle(Theme.muted) }.buttonStyle(.plain).keyboardShortcut(.cancelAction) }.padding(24)
+            HStack {
+                Text(video.title).font(.title3.weight(.semibold)).lineLimit(1).textSelection(.enabled)
+                Spacer()
+                Button { dismiss() } label: {
+                    Label(L10n.text("关闭"), systemImage: "xmark.circle.fill").labelStyle(.iconOnly).font(.system(size: 20)).foregroundStyle(Theme.muted)
+                }.buttonStyle(.plain).keyboardShortcut(.cancelAction)
+            }.padding(.horizontal, 24).padding(.vertical, 16)
+            Rectangle().fill(Theme.line).frame(height: 1)
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    HStack(alignment: .top, spacing: 25) {
-                        PosterView(video: video).frame(width: 165, height: 235).clipShape(RoundedRectangle(cornerRadius: 11))
-                        VStack(alignment: .leading, spacing: 13) {
-                            Text(video.title).font(.system(size: 27, weight: .semibold)).textSelection(.enabled)
-                            Text([video.year, video.area, video.note].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 12)).foregroundStyle(Theme.muted)
-                            if !video.director.isEmpty { Text(L10n.text("导演  \(video.director)")).font(.system(size: 12)).foregroundStyle(Theme.muted) }
-                            if !video.actor.isEmpty { Text(L10n.text("主演  \(video.actor)")).font(.system(size: 12)).foregroundStyle(Theme.muted).lineLimit(3) }
-                            Text(selection.site?.name ?? L10n.text("开放电影 / 视频直链")).font(.system(size: 10)).foregroundStyle(Theme.accent)
-                            HStack(spacing: 12) {
-                                Button { start() } label: { Label(selection.resume == nil ? L10n.text("立即播放") : L10n.text("继续播放"), systemImage: "play.fill") }.buttonStyle(.borderedProminent).disabled(line == nil || loading)
-                                Button { store.toggleFavorite(video, site: selection.site) } label: { Image(systemName: store.isFavorite(video, site: selection.site) ? "heart.fill" : "heart") }.buttonStyle(.bordered).help(L10n.text("收藏影片"))
-                            }.padding(.top, 7)
-                            if let resume = selection.resume, resume.position > 0 { Text(L10n.text("上次看到 \(resume.episode?.name ?? "") · \(formatTime(resume.position))")).font(.system(size: 10)).foregroundStyle(Theme.muted) }
-                        }.frame(maxWidth: .infinity, alignment: .leading)
+                LazyVStack(alignment: .leading, spacing: 20) {
+                    overview
+                    if let error { ErrorBanner(message: error) { loadAttempt += 1 } }
+                    if let line { episodePicker(line) }
+                    else if loading { ProgressView(L10n.text("正在获取剧集…")).frame(maxWidth: .infinity) }
+                    else if error == nil {
+                        Text(L10n.text("这个接口没有返回可播放的剧集地址。")).font(.system(size: 12)).foregroundStyle(Theme.muted)
                     }
-                    if loading { ProgressView(L10n.text("正在获取剧集…")).frame(maxWidth: .infinity) }
-                    if let error { ErrorBanner(message: error) { Task { await load() } } }
-                    if !video.summary.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) { Text(L10n.text("剧情简介")).font(.system(size: 14, weight: .semibold)); Text(video.summary).font(.system(size: 12)).lineSpacing(6).foregroundStyle(Theme.muted).textSelection(.enabled) }
-                    }
-                    if !video.lines.isEmpty && !loading {
-                        HStack { Text(L10n.text("选集播放")).font(.system(size: 15, weight: .semibold)); Spacer(); Text(L10n.text("\(line?.episodes.count ?? 0) 集")).font(.system(size: 11)).foregroundStyle(Theme.muted) }
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack {
-                                ForEach(video.lines) { item in
-                                    Button { lineID = item.id } label: { Text(item.name).font(.system(size: 12)).padding(.horizontal, 15).padding(.vertical, 8).foregroundStyle(line?.id == item.id ? Theme.accent : Theme.muted).background(line?.id == item.id ? Theme.accent.opacity(0.1) : Theme.panel, in: Capsule()) }.buttonStyle(.plain)
-                                }
-                            }
-                        }
-                        if let line {
-                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 9)], spacing: 9) {
-                                ForEach(Array(line.episodes.enumerated()), id: \.offset) { index, episode in
-                                    Button { store.play(video: video, site: selection.site, line: line, index: index) } label: { Text(episode.name).font(.system(size: 12)).lineLimit(1).frame(maxWidth: .infinity).padding(.vertical, 11).background(Theme.panel, in: RoundedRectangle(cornerRadius: 7)) }.buttonStyle(.plain)
-                                }
-                            }
-                        }
-                    } else if !loading && error == nil { Text(L10n.text("这个接口没有返回可播放的剧集地址。")).font(.system(size: 12)).foregroundStyle(Theme.muted) }
-                }.padding(.horizontal, 28).padding(.bottom, 28)
+                    if !synopsis.isEmpty { synopsisPanel }
+                }.padding(.horizontal, 24).padding(.vertical, 20)
             }
         }.frame(width: 740, height: 650).background(Theme.background).tint(Theme.accent)
-            .task { await load() }
+            .task(id: loadAttempt) { await load() }
     }
+
+    private var overview: some View {
+        HStack(alignment: .top, spacing: 16) {
+            PosterView(video: video).frame(width: 86, height: 120).clipShape(RoundedRectangle(cornerRadius: 9))
+            VStack(alignment: .leading, spacing: 7) {
+                let metadata = [video.year, video.area, video.note].filter { !$0.isEmpty }.joined(separator: " · ")
+                if !metadata.isEmpty { Text(metadata).lineLimit(1) }
+                if !video.director.isEmpty { Text(L10n.text("导演  \(video.director)")).lineLimit(1) }
+                if !video.actor.isEmpty { Text(L10n.text("主演  \(video.actor)")).lineLimit(1) }
+                Text(selection.site?.name ?? L10n.text("开放电影 / 视频直链")).font(.caption).foregroundStyle(Theme.accent).lineLimit(1)
+                HStack(spacing: 10) {
+                    Button { start() } label: {
+                        Label(selection.resume == nil ? L10n.text("立即播放") : L10n.text("继续播放"), systemImage: "play.fill")
+                    }.buttonStyle(.borderedProminent).disabled(line == nil)
+                    Button { store.toggleFavorite(video, site: selection.site) } label: {
+                        Label(L10n.text("收藏影片"), systemImage: store.isFavorite(video, site: selection.site) ? "heart.fill" : "heart").labelStyle(.iconOnly)
+                    }.buttonStyle(.bordered).help(L10n.text("收藏影片"))
+                }
+                if let resume = selection.resume, resume.position > 0 {
+                    Text(L10n.text("上次看到 \(resume.episode?.name ?? "") · \(formatTime(resume.position))")).font(.caption).lineLimit(1)
+                }
+            }.font(.system(size: 12)).foregroundStyle(Theme.muted).frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var synopsisPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(L10n.text("剧情简介")).font(.system(size: 14, weight: .semibold))
+                Spacer()
+                if synopsis.count > 110 || synopsis.contains("\n") {
+                    Button(synopsisExpanded ? L10n.text("收起简介") : L10n.text("展开简介")) { synopsisExpanded.toggle() }.buttonStyle(.plain).foregroundStyle(Theme.accent)
+                }
+            }
+            Text(synopsis).font(.system(size: 12)).lineSpacing(5).lineLimit(synopsisExpanded ? nil : 3)
+                .foregroundStyle(Theme.muted).textSelection(.enabled)
+        }
+    }
+
+    private enum LineGroup: String, CaseIterable {
+        case quark, baidu, other
+        init(_ line: PlayLine) {
+            self = CSPDriveProvider.identify(line: line.name, message: nil, site: "").flatMap { Self(rawValue: $0.rawValue) } ?? .other
+        }
+        var title: String {
+            switch self {
+            case .quark: L10n.text("夸克网盘")
+            case .baidu: L10n.text("百度网盘")
+            case .other: L10n.text("其他线路")
+            }
+        }
+    }
+
+    private func episodePicker(_ active: PlayLine) -> some View {
+        let groups = Dictionary(grouping: video.lines, by: LineGroup.init)
+        let grouped = groups.count > 1
+        let activeGroup = LineGroup(active)
+        let visibleLines = grouped ? groups[activeGroup, default: []] : video.lines
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(L10n.text("选集播放")).font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Text(L10n.text("\(episodeGroups.count) 集")).font(.caption).foregroundStyle(Theme.muted)
+            }
+            if grouped {
+                HStack(spacing: 8) {
+                    ForEach(LineGroup.allCases, id: \.self) { group in
+                        if let first = groups[group]?.first { lineButton(group.title, selected: activeGroup == group) { selectLine(first) } }
+                    }
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(visibleLines) { item in lineButton(item.name, selected: item.id == active.id) { selectLine(item) } }
+                }
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 8)], spacing: 8) {
+                ForEach(episodeGroups) { episodeCell($0, on: active) }
+            }
+        }
+    }
+
+    private func lineButton(_ name: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(name).font(.system(size: 12)).lineLimit(1).padding(.horizontal, 13).padding(.vertical, 7)
+                .foregroundStyle(selected ? Theme.accent : Theme.muted)
+                .background(selected ? Theme.accent.opacity(0.12) : Theme.panel, in: Capsule())
+        }.buttonStyle(.plain).help(name)
+    }
+
+    private func episodeCell(_ group: TitleDetailPresentation.EpisodeGroup, on line: PlayLine) -> some View {
+        let first = group.variants[0]
+        let name: String
+        switch group.id {
+        case .number(let season?, let episode): name = String(format: "S%02dE%02d", season, episode)
+        case .number(nil, let episode): name = L10n.text("第 \(String(format: "%02d", episode)) 集")
+        case .original: name = first.episode.name
+        }
+        let multiple = group.variants.count > 1
+        let metadata = multiple ? L10n.text("\(group.variants.count) 个版本") : variantMetadata(first)
+        return Button {
+            if multiple { versionPicker = group.id }
+            else { play(first.episode, on: line) }
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text(name).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                    if multiple { Image(systemName: "chevron.down").font(.caption2).foregroundStyle(Theme.accent) }
+                }
+                if !metadata.isEmpty { Text(metadata).font(.caption2).foregroundStyle(Theme.muted).lineLimit(1) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading).frame(height: 40).padding(.horizontal, 9)
+            .background(Theme.panel, in: RoundedRectangle(cornerRadius: 7)).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(group.variants.map(\.episode.name).joined(separator: "\n"))
+        .popover(isPresented: Binding(get: { versionPicker == group.id }, set: { open in
+            if !open && versionPicker == group.id { versionPicker = nil }
+        })) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(name).font(.headline)
+                ForEach(group.variants) { variant in
+                    Button {
+                        versionPicker = nil
+                        play(variant.episode, on: line)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            let fields = variantMetadata(variant)
+                            if !fields.isEmpty { Text(fields).font(.caption).foregroundStyle(Theme.accent) }
+                            Text(variant.episode.name).lineLimit(2).multilineTextAlignment(.leading)
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                            .background(Theme.panel, in: RoundedRectangle(cornerRadius: 6))
+                    }.buttonStyle(.plain).help(variant.episode.name)
+                }
+            }.padding(14).frame(width: 300).background(Theme.background)
+        }
+    }
+
+    private func variantMetadata(_ variant: TitleDetailPresentation.EpisodeGroup.Variant) -> String {
+        [variant.format, variant.size].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func selectLine(_ line: PlayLine) {
+        guard lineID != line.id else { return }
+        versionPicker = nil
+        lineID = line.id
+        episodeGroups = TitleDetailPresentation.episodeGroups(line.episodes)
+    }
+
+    private func updateVideo(_ value: Video) {
+        let previous = line
+        if video.summary != value.summary { synopsis = TitleDetailPresentation.synopsis(value.summary) }
+        video = value
+        if previous?.episodes != line?.episodes {
+            episodeGroups = TitleDetailPresentation.episodeGroups(line?.episodes ?? [])
+        }
+    }
+
     private func load() async {
-        loading = true; error = nil
-        defer { loading = false }
+        loading = line == nil; error = nil
         do {
-            if let result = try await store.checkedDetail(selection.video, site: selection.site) { video = result }
-            else { video.lines = [] }
+            let detail = try await store.loadDetail(selection.video, site: selection.site)
+            let preview = try await store.checkDetail(detail, site: selection.site, probeLimit: 0)
+            updateVideo(preview)
+            loading = false
+            if !preview.lines.isEmpty, selection.site?.requiresCSP != true {
+                updateVideo(try await store.checkDetail(preview, site: selection.site, probeLimit: 8))
+            }
         } catch {
-            if !Task.isCancelled { self.error = L10n.string(error.localizedDescription) }
+            guard !Task.isCancelled else { return }
+            loading = false
+            self.error = L10n.string(error.localizedDescription)
+        }
+    }
+    private func play(_ episode: Episode, on previousLine: PlayLine, position: Double = 0) {
+        guard let line = video.lines.first(where: { $0.id == previousLine.id }),
+              line.episodes.contains(episode) else { return }
+        var candidate = video
+        candidate.lines = [PlayLine(name: line.name, episodes: [episode])]
+        Task {
+            let permitted = await store.availability.filter([candidate], site: selection.site, probeLimit: 0)
+            guard store.detail?.presentationID == selection.presentationID else { return }
+            if permitted.isEmpty {
+                error = L10n.text("这集的播放地址已失效，请选择其他线路或版本。")
+                return
+            }
+            guard let current = video.lines.first(where: { $0.id == line.id }), let index = current.episodes.firstIndex(of: episode) else { return }
+            store.play(video: video, site: selection.site, line: current, index: index, position: position)
         }
     }
     private func start() {
         if let resume = selection.resume, let episode = resume.episode {
             for line in video.lines {
-                if let index = line.episodes.firstIndex(where: { $0.url == episode.url }) { store.play(video: video, site: selection.site, line: line, index: index, position: resume.position); return }
+                if let match = line.episodes.first(where: { $0.url == episode.url }) { play(match, on: line, position: resume.position); return }
             }
         }
-        if let line { store.play(video: video, site: selection.site, line: line, index: 0) }
+        if let line, let first = line.episodes.first { play(first, on: line) }
     }
 }
 
@@ -290,7 +462,24 @@ struct PlaybackSurface: View {
             ZStack {
                 Color.black
                 let isActiveSurface = !fullscreen.isPresented || isFullscreen
-                if isActiveSurface, controller.showsPlaybackAuthorization, let authorization = controller.playbackAuthorization {
+                if isActiveSurface, let drive = store.driveAuthorization {
+                    let source = current.site?.name ?? current.line.name
+                    switch drive {
+                    case .preparing:
+                        PlaybackAuthorizationPrompt(authorization: nil, sourceName: source, status: L10n.text("正在获取网盘登录二维码…"),
+                                                    isPreparing: true, retry: nil, dismiss: store.cancelDriveAuthorization)
+                    case .waiting(let provider, let code, let reconnecting):
+                        let message = provider == .baidu ? L10n.text("请用百度网盘 App 扫码并确认。登录成功后将自动继续播放。") :
+                            L10n.text("请用夸克 App 扫码并确认。登录成功后将自动继续播放。")
+                        PlaybackAuthorizationPrompt(authorization: code, sourceName: source,
+                                                    status: reconnecting ? message + "\n" + L10n.text("正在重新连接，仍可扫描当前二维码。") : message,
+                                                    retryTitle: L10n.text("刷新二维码"), retry: store.refreshDriveAuthorization, dismiss: store.cancelDriveAuthorization)
+                    case .failed(let code, let message):
+                        PlaybackAuthorizationPrompt(authorization: code, sourceName: source, status: message, codeIsActive: false,
+                                                    retryTitle: L10n.text("刷新二维码"),
+                                                    retry: store.authorizeDrive, dismiss: store.cancelDriveAuthorization)
+                    }
+                } else if isActiveSurface, controller.showsPlaybackAuthorization, let authorization = controller.playbackAuthorization {
                     PlaybackAuthorizationPrompt(
                         authorization: authorization,
                         sourceName: current.site?.name ?? current.line.name,
@@ -310,7 +499,9 @@ struct PlaybackSurface: View {
                         Image(systemName: "exclamationmark.circle").font(.system(size: 35)).foregroundStyle(Theme.accent)
                         Text(L10n.string(controller.failure?.title ?? "暂时无法播放")).font(.system(size: 18, weight: .semibold))
                         let fromWebPage = current.webPageURL != nil && current.resolvedEpisode != nil
-                        Text(fromWebPage ? L10n.text("已找到网页中的视频地址，但视频仍无法播放。") + "\n" + error : error)
+                        let drive = store.driveLoginProvider
+                        let playbackMessage = fromWebPage ? L10n.text("已找到网页中的视频地址，但视频仍无法播放。") + "\n" + error : error
+                        Text(drive.map { $0 == .baidu ? L10n.text("此线路需要登录百度网盘。") : L10n.text("此线路需要登录夸克网盘。") } ?? playbackMessage)
                             .font(.system(size: 12)).foregroundStyle(Theme.muted).multilineTextAlignment(.center).frame(maxWidth: 420)
                         if let message = controller.playbackLoginMessage {
                             VStack(alignment: .leading, spacing: 5) {
@@ -321,6 +512,9 @@ struct PlaybackSurface: View {
                             .frame(maxWidth: 420, alignment: .leading)
                         }
                         HStack {
+                            if let drive {
+                                Button(drive == .baidu ? L10n.text("百度网盘扫码登录") : L10n.text("夸克扫码登录"), action: store.authorizeDrive)
+                            }
                             if controller.playbackAuthorization != nil {
                                 Button(L10n.text("扫码授权")) { controller.showsPlaybackAuthorization = true }
                             }
@@ -399,8 +593,8 @@ struct LiveView: View {
                     }.pickerStyle(.segmented).labelsHidden().frame(width: 166).help(L10n.text("切换直播频道的展示方式"))
                 }
                 if let error = store.liveError { ErrorBanner(message: error) { store.refreshLive() } }
-                if store.liveLoading { ProgressView(L10n.text("正在加载直播列表…")).padding() }
-                if store.channels.isEmpty && !store.liveLoading {
+                if store.liveContentLoading { ProgressView(L10n.text("正在加载直播列表…")).padding() }
+                if store.channels.isEmpty && !store.liveContentLoading {
                     if store.selectedLiveSource?.subscriptions.isEmpty == false {
                         EmptyViewCard(icon: "folder", title: L10n.text("请选择一个子配置"), message: L10n.text("这个直播源包含多个配置地址，可以在配置管理中添加并选择。"), action: L10n.text("查看子配置")) { store.section = .sources }
                     } else {
@@ -434,16 +628,17 @@ struct LiveView: View {
                             }
                         }
                     }
-                    if visibleSections.isEmpty && !store.liveLoading { Text(L10n.text("没有匹配的频道。")).foregroundStyle(Theme.muted).padding() }
+                    if visibleSections.isEmpty && !store.liveContentLoading { Text(L10n.text("没有匹配的频道。")).foregroundStyle(Theme.muted).padding() }
                 }
             }.padding(32)
         }
+        .task { store.loadLiveIfNeeded() }
         .task(id: filterKey) {
             let index = store.channelIndex, group = browser.group, query = browser.query, grouping = browser.grouping
             let result = await Task.detached(priority: .userInitiated) { index.sections(group: group, query: query, grouping: grouping) }.value
             guard !Task.isCancelled else { return }
             visibleSections = result; let channels = result.flatMap(\.channels); store.setLiveNavigation(channels)
-            if restorePending && !store.liveLoading {
+            if restorePending && !store.liveContentLoading {
                 restorePending = false
                 if let id = browser.lastChannelID, channels.contains(where: { $0.id == id }) {
                     await Task.yield()

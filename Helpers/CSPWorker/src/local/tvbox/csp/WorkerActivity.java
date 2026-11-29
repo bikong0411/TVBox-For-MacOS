@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Looper;
 import android.widget.TextView;
 import dalvik.system.DexClassLoader;
 import org.json.JSONObject;
@@ -18,7 +19,10 @@ import java.util.concurrent.*;
 /** A private, authenticated RPC worker. All third-party bytecode runs in the VM. */
 public final class WorkerActivity extends Activity {
     private static final int LIMIT = 24 * 1024 * 1024;
-    private final Map<String, Object> spiders = new LinkedHashMap<>();
+    private final Map<String, Object> spiders = new LinkedHashMap<>(16, 0.75f, true);
+    private final Set<String> transientSessions = new HashSet<>();
+    private final String instanceID = UUID.randomUUID().toString();
+    private final GuestMedia guestMedia = new GuestMedia();
     private String componentHash = "";
     private volatile String token;
     private ClassLoader loader;
@@ -93,7 +97,15 @@ public final class WorkerActivity extends Activity {
                 reply(socket, 401, new JSONObject().put("error", "AUTH_REQUIRED")); return;
             }
             if (request[0].equals("GET") && request[1].equals("/health")) {
-                reply(socket, 200, new JSONObject().put("protocol", 1).put("runtime", "android-art").put("bootCompleted", property("sys.boot_completed").equals("1")).put("abi", android.os.Build.SUPPORTED_ABIS[0])); return;
+                reply(socket, 200, new JSONObject().put("protocol", 1).put("runtime", "android-art").put("instance", instanceID).put("bootCompleted", property("sys.boot_completed").equals("1")).put("abi", android.os.Build.SUPPORTED_ABIS[0])); return;
+            }
+            if (request[0].equals("POST") && request[1].equals("/restart-worker")) {
+                reply(socket, 200, new JSONObject().put("restarting", true));
+                new Handler(Looper.getMainLooper()).postDelayed(() -> android.os.Process.killProcess(android.os.Process.myPid()), 80);
+                return;
+            }
+            if ((request[0].equals("GET") || request[0].equals("HEAD")) && request[1].startsWith("/guest-media/")) {
+                guestMedia.serve(socket, request[0], request[1], headers); return;
             }
             if ((request[0].equals("GET") || request[0].equals("HEAD")) && request[1].startsWith("/media/")) {
                 serveMedia(socket, request[0], request[1], headers); return;
@@ -144,7 +156,9 @@ public final class WorkerActivity extends Activity {
             String json = String.valueOf(result);
             if (result == null || json.trim().isEmpty() || json.trim().equals("null")) return error("SPIDER_RESULT_EMPTY");
             if (json.getBytes("UTF-8").length > 8 * 1024 * 1024) return error("RESULT_LIMIT");
-            return new JSONObject().put("result", new JSONObject(json));
+            JSONObject value = new JSONObject(json);
+            if (command.equals("player")) guestMedia.register(value, request.optJSONObject("mediaHeaders"));
+            return new JSONObject().put("result", value);
         } catch (Throwable failure) {
             // No plugin-controlled message, response body or URL crosses the
             // error channel. The host maps stable codes to readable Chinese.
@@ -262,8 +276,9 @@ public final class WorkerActivity extends Activity {
     private JSONObject load(JSONObject request) throws Exception {
         String session = request.getString("session"), name = request.getString("class");
         if (!session.matches("[a-f0-9]{64}") || !name.matches("com\\.github\\.catvod\\.spider\\.[A-Za-z_$][A-Za-z0-9_$]{0,159}")) return error("BAD_MODULE");
-        if (spiders.containsKey(session)) return new JSONObject().put("loaded", true);
-        if (spiders.size() >= 16) return error("SESSION_LIMIT");
+        if (spiders.get(session) != null) return new JSONObject().put("loaded", true);
+        boolean disposable = request.optBoolean("transient", false);
+        if (spiders.size() >= 16 && (!disposable || transientSessions.isEmpty())) return error("SESSION_LIMIT");
         byte[] data = android.util.Base64.decode(request.getString("module"), android.util.Base64.DEFAULT);
         if (data.length < 4 || data.length > 16 * 1024 * 1024 || data[0] != 'P' || data[1] != 'K') return error("BAD_MODULE");
         String hash = hex(MessageDigest.getInstance("SHA-256").digest(data));
@@ -300,10 +315,23 @@ public final class WorkerActivity extends Activity {
         Class<?> entry;
         try { entry = loader.loadClass(name); }
         catch (ClassNotFoundException missing) { return error("ENTRY_CLASS_MISSING"); }
+        if (spiders.size() >= 16) {
+            // Iteration is in access order. Playback and login sessions are never eligible.
+            Iterator<Map.Entry<String, Object>> iterator = spiders.entrySet().iterator();
+            while (iterator.hasNext()) {
+                Map.Entry<String, Object> old = iterator.next();
+                if (!transientSessions.remove(old.getKey())) continue;
+                Object spider = old.getValue();
+                iterator.remove();
+                try { call(spider, "destroy"); } catch (Exception ignored) { }
+                break;
+            }
+        }
         Object spider = entry.getDeclaredConstructor().newInstance();
         try { spider.getClass().getField("siteKey").set(spider, session); } catch (NoSuchFieldException ignored) { }
         call(spider, "init", getApplication(), request.optString("extend", ""));
         spiders.put(session, spider);
+        if (disposable) transientSessions.add(session);
         return new JSONObject().put("loaded", true);
     }
     private static Object call(Object target, String name, Object... args) throws Exception { return method(target.getClass(), name, args).invoke(target, args); }

@@ -30,6 +30,87 @@ import Testing
         #expect(await checker.filter([unavailable], site: nil, probeLimit: 0).isEmpty)
     }
 
+    @Test func detailPreviewFiltersKnownFailuresWhileNewChecksCanRemoveMoreEpisodes() async throws {
+        let checker = availability()
+        let previouslyChecked = video(urls: [fixture + "/missing"])
+        #expect(await checker.filter([previouslyChecked], site: nil).isEmpty)
+        let detail = video(urls: [fixture + "/missing", fixture + "/gone", fixture + "/ready"])
+        let previewResult = await checker.filter([detail], site: nil, probeLimit: 0)
+        let preview = try #require(previewResult.first)
+        #expect(preview.lines.first?.episodes.map(\.url) == [fixture + "/gone", fixture + "/ready"])
+        let updated = await checker.filter([preview], site: nil)
+        #expect(updated.first?.lines.first?.episodes.map(\.url) == [fixture + "/ready"])
+    }
+
+    @Test func reusedSearchHitsHideNewlyConfirmedFailures() async {
+        let checker = availability()
+        let site = Site(key: "cached", name: "Fixture", type: 1, api: fixture)
+        let source = VODSearchSource(subscription: "Fixture", site: site)
+        let gone = video("Expired", urls: [fixture + "/gone"])
+        let available = video("Available", urls: [fixture + "/missing", fixture + "/ready"])
+        let knownMissingSummary = video("Bad summary")
+        _ = await checker.filter([gone, available], site: site)
+        await checker.rememberCatalogChecks(site: site, resolved: [knownMissingSummary.id], visible: [])
+        let hits = [gone, available, knownMissingSummary].map { VODSearchHit(video: $0, source: source) }
+        let visible = await checker.cachedSearchResults(hits)
+        #expect(visible.map(\.video.id) == [available.id])
+        #expect(visible.first?.video.lines.first?.episodes.map(\.url) == [fixture + "/ready"])
+    }
+
+    @Test func recentCacheExpiresAndRemovesOnlyMatchingEntries() {
+        let start = ContinuousClock.now
+        var cache = VODRecentCache<String, String>(limit: 2, lifetime: .seconds(10))
+        cache.store("a", for: "source-a", now: start)
+        cache.store("b", for: "source-b", now: start + .seconds(1))
+        #expect(cache.value(for: "source-a", now: start + .seconds(2)) == "a")
+        cache.store("c", for: "other", now: start + .seconds(3))
+        #expect(cache.value(for: "source-b", now: start + .seconds(3)) == nil)
+        #expect(cache.values(where: { $0.hasPrefix("source") }, now: start + .seconds(3)) == ["a"])
+        cache.remove { $0.hasPrefix("source") }
+        #expect(cache.value(for: "source-a", now: start + .seconds(4)) == nil)
+        #expect(cache.value(for: "other", now: start + .seconds(10)) == "c")
+        #expect(cache.value(for: "other", now: start + .seconds(13)) == nil)
+    }
+
+    @Test func searchRankingPreservesUntriedOrderAndFavorsFastSourcesWithResults() {
+        func source(_ id: String) -> VODSearchSource {
+            VODSearchSource(subscription: "Fixture", site: Site(key: id, name: id, type: 1, api: fixture + "/" + id))
+        }
+        let fast = source("fast"), empty = source("empty"), slow = source("slow"), unavailable = source("failed")
+        let newSource = source("new"), anotherNewSource = source("another")
+        let sources = [newSource, unavailable, empty, slow, anotherNewSource, fast]
+        var history = VODSearchHistory()
+        #expect(history.ranked(sources) == sources)
+        history.record(fast, elapsed: 0.8, resultCount: 2)
+        history.record(empty, elapsed: 0.3, resultCount: 0)
+        history.record(slow, elapsed: 7, resultCount: 1)
+        history.record(unavailable, elapsed: 1, resultCount: nil)
+        #expect(history.ranked(sources) == [fast, empty, newSource, anotherNewSource, slow, unavailable])
+    }
+
+    @Test func resultIndexReplacesPreviewsAndKeepsOtherSourcesInTheSameTitleGroup() {
+        let first = VODSearchSource(subscription: "B", site: Site(key: "a", name: "A", type: 1, api: fixture))
+        let second = VODSearchSource(subscription: "A", site: Site(key: "b", name: "B", type: 1, api: fixture))
+        let original = VODSearchHit(video: video(), source: first)
+        let extra = VODSearchHit(video: video("Another Show"), source: first)
+        let alternative = VODSearchHit(video: video(), source: second)
+        let checked = VODSearchHit(video: video(urls: [fixture + "/ready"]), source: first)
+        var index = VODSearchResultIndex()
+        index.replace(first, with: [original, extra, original])
+        index.replace(second, with: [alternative])
+        let preview = index.snapshot()
+        #expect(preview.groups.count == 2)
+        #expect(preview.groups.last?.alternatives == [alternative, original])
+        #expect(preview.sources == [second, first])
+        index.replace(first, with: [checked])
+        let verified = index.snapshot()
+        #expect(verified.groups.count == 1)
+        #expect(verified.groups.first?.alternatives == [alternative, checked])
+        index.replace(first, with: [])
+        #expect(index.snapshot().sources == [second])
+        #expect(index.snapshot().groups.first?.alternatives == [alternative])
+    }
+
     @Test func crawlerFailuresAreScopedToAnInterfaceAndLine() async throws {
         let checker = availability()
         let definition = try CSPDefinition(component: CSPComponent("https://fixture.invalid/f.jar"), api: "csp_Test")
@@ -154,6 +235,27 @@ import Testing
         #expect(checked.count == 4)
     }
 
+    @MainActor @Test func slowAvailabilityChecksDoNotBlockLaterCatalogs() async {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [VODSearchProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let service = TVService(session: session)
+        let sources = (0..<12).map { index in
+            VODSearchSource(subscription: "Fixture", site: Site(key: String(index), name: "Fixture", type: 1,
+                            api: fixture + "/queue-catalog/\(index)"))
+        }
+        var previews = Set<String>(), finished = 0
+        await service.searchAcrossSources(sources, query: "Example", availability: availability(), onPreview: { source, _ in
+            previews.insert(source.id)
+        }) { _, _, success in
+            #expect(success)
+            if finished == 0 { #expect(previews.count == sources.count) }
+            finished += 1
+        }
+        #expect(finished == sources.count)
+    }
+
     @MainActor @Test func playbackSearchIgnoresUnrelatedAndExpiredCatalogResults() async {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [VODSearchProtocol.self]
@@ -229,6 +331,17 @@ import Testing
             in: sites.map { VODSearchSource(subscription: "Test", site: $0) }, excluding: current)
         #expect(alternatives.map(\.id) == ["distinct"])
     }
+
+    @Test func playbackCheckKeepsItsOwnAgeAndSourceIdentity() {
+        let start = Date(timeIntervalSince1970: 1000)
+        let source = Site(key: "checked", name: "Checked", type: 1, api: fixture)
+        let hit = VODSearchHit(video: video(), source: VODSearchSource(subscription: "Test", site: source), playbackCheckedAt: start)
+        var updated = source
+        updated.headers = ["Referer": "https://changed.invalid/"]
+        #expect(hit.hasRecentPlaybackCheck(for: source, now: start.addingTimeInterval(119)))
+        #expect(!hit.hasRecentPlaybackCheck(for: source, now: start.addingTimeInterval(120)))
+        #expect(!hit.hasRecentPlaybackCheck(for: updated, now: start))
+    }
 }
 
 private actor SearchCrawlerFixture: CSPTransport {
@@ -258,7 +371,18 @@ private final class VODSearchProtocol: URLProtocol {
         }
         let queries = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
         let json: String
-        if url.path == "/batch", queries?.contains(URLQueryItem(name: "ids", value: "Bad,Good,Unknown")) == true {
+        if url.path.hasPrefix("/queue-probe/") {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
+            return
+        } else if url.path.hasPrefix("/queue-catalog/") {
+            let index = url.lastPathComponent
+            json = #"{"list":[{"vod_id":"\#(index)","vod_name":"Example Show","vod_play_from":"HD","vod_play_url":"EP1$https://media.example.invalid/queue-probe/\#(index)"}]}"#
+        } else if url.path == "/batch", queries?.contains(URLQueryItem(name: "ids", value: "Bad,Good,Unknown")) == true {
             json = #"{"list":[{"vod_id":"Bad","vod_name":"Bad","vod_play_from":"HD","vod_play_url":"正片$https://media.example.invalid/gone"},{"vod_id":"Good","vod_name":"Good","vod_play_from":"HD","vod_play_url":"正片$https://media.example.invalid/ready"}]}"#
         } else if url.path == "/search-mixed" {
             json = #"{"list":[{"vod_id":"unrelated","vod_name":"Other Show"},{"vod_id":"remake","vod_name":"Example Show","vod_year":"2025"},{"vod_id":"expired","vod_name":"Example Show","vod_year":"2024","vod_play_from":"HD","vod_play_url":"EP1$https://media.example.invalid/gone"},{"vod_id":"ready","vod_name":"Example Show","vod_year":"2024","vod_play_from":"HD","vod_play_url":"EP1$https://media.example.invalid/ready"}]}"#

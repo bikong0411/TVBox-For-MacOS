@@ -22,6 +22,21 @@ public actor VODAvailability {
         }
     }
 
+    public func cachedSearchResults(_ hits: [VODSearchHit]) -> [VODSearchHit] {
+        let now = Date()
+        return hits.compactMap { hit in
+            var video = hit.video
+            let site = hit.source.site
+            if video.lines.isEmpty {
+                let failure = catalogFailures[CatalogTitle(site: site, id: video.id)]
+                return (failure ?? .distantPast) <= now ? hit : nil
+            }
+            video.lines = usableLines(video.lines, site: site)
+            guard !video.lines.isEmpty else { return nil }
+            return VODSearchHit(video: video, source: hit.source, playbackCheckedAt: hit.playbackCheckedAt)
+        }
+    }
+
     func rememberCatalogChecks(site: Site, resolved: Set<String>, visible: Set<String>) {
         let expires = Date().addingTimeInterval(120)
         for id in resolved {
@@ -51,7 +66,7 @@ public actor VODAvailability {
         }
         let headers = site?.headers ?? [:]
         // A separate probe cannot reproduce arbitrary credentials or headers.
-        if site?.requiresCSP != true && headers.keys.allSatisfy({ ["user-agent", "referer", "referrer"].contains($0.lowercased()) }) {
+        if probeLimit > 0 && site?.requiresCSP != true && headers.keys.allSatisfy({ ["user-agent", "referer", "referrer"].contains($0.lowercased()) }) {
             var seen = Set<URL>()
             // Check one episode per title first, then spend any remaining
             // budget on other episodes. A long show cannot starve the grid.

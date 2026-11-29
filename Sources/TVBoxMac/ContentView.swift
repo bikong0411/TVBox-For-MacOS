@@ -117,11 +117,12 @@ struct DiscoverView: View {
                     RepositoryBrowserView(subscriptions: config.subscriptions)
                 } else {
                     let videos = store.displayedVideos
+                    let supportedSites = store.supportedSites
                     HStack(spacing: 12) {
                         Text(store.submittedQuery.isEmpty ? L10n.text("探索片库") : L10n.text("搜索结果")).font(.system(size: 21, weight: .semibold))
-                        if !store.supportedSites.isEmpty {
+                        if !supportedSites.isEmpty {
                             Picker(L10n.text("影视源"), selection: Binding(get: { store.siteID }, set: { store.selectSite($0) })) {
-                                ForEach(store.supportedSites) { Text($0.name).tag($0.id) }
+                                ForEach(supportedSites) { Text($0.name).tag($0.id) }
                             }.labelsHidden().frame(maxWidth: 190)
                         }
                         Spacer()
@@ -170,14 +171,14 @@ struct DiscoverView: View {
                                 #endif
                             }
                         }.frame(maxWidth: .infinity).padding(70)
-                    } else if !store.isDemo && store.supportedSites.isEmpty {
+                    } else if !store.isDemo && supportedSites.isEmpty {
                         EmptyViewCard(icon: "puzzlepiece.extension", title: L10n.text("暂时没有可调用的接口"), message: L10n.text("Java / CSP 接口需要完整运行时及有效的 spider 配置。旧配置请先在配置管理中刷新一次，也可以切换其他接口。"), action: L10n.text("查看配置")) { store.section = .sources }
                     } else if videos.isEmpty && store.catalogError == nil && store.page >= store.pageCount {
                         EmptyViewCard(icon: "magnifyingglass", title: L10n.text("没有找到影片"), message: L10n.text("试试其他关键词、分类或影视源。"))
                     } else {
                         LazyVGrid(columns: columns, alignment: .leading, spacing: 25) {
-                            ForEach(Array(videos.enumerated()), id: \.element.id) { index, video in
-                                VideoCard(video: video, index: index) { store.show(video, site: store.site) }
+                            ForEach(videos) { video in
+                                VideoCard(video: video, onHover: { store.hoverDetail($0, video: video, site: store.site) }) { store.show(video, site: store.site) }
                             }
                         }
                         if store.page < store.pageCount {
@@ -280,8 +281,9 @@ struct RepositoryBrowserView: View {
 
 struct VideoCard: View {
     let video: Video
-    var index: Int = 0
+    var index: Int? = nil
     var footnote: String? = nil
+    var onHover: ((Bool) -> Void)? = nil
     let action: () -> Void
     @State private var hovered = false
     var body: some View {
@@ -299,29 +301,35 @@ struct VideoCard: View {
                 Text(video.title).font(.system(size: 13, weight: .medium)).lineLimit(1).foregroundStyle(.white.opacity(0.9)).frame(maxWidth: .infinity, alignment: .leading)
                 Text(footnote ?? [video.year, video.area].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 10)).foregroundStyle(Theme.muted).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-        }.buttonStyle(.plain).onHover { hovered = $0 }
+        }.buttonStyle(.plain).onHover { hovered = $0; onHover?($0) }
     }
 }
 
 struct PosterView: View {
     let video: Video
-    var index: Int = 0
+    var index: Int? = nil
     @Environment(\.displayScale) private var displayScale
     @State private var thumbnail: (url: URL, image: CGImage)?
-    private var colors: [Color] {
-        let palette: [[Color]] = [[Color(red: 0.18, green: 0.39, blue: 0.34), Color(red: 0.05, green: 0.14, blue: 0.14)], [Color(red: 0.43, green: 0.25, blue: 0.24), Color(red: 0.14, green: 0.09, blue: 0.16)], [.indigo.opacity(0.7), Theme.panel], [.brown, Theme.panel]]
-        return palette[index % palette.count]
+    private static let palette: [[Color]] = [
+        [Color(red: 0.18, green: 0.39, blue: 0.34), Color(red: 0.05, green: 0.14, blue: 0.14)],
+        [Color(red: 0.43, green: 0.25, blue: 0.24), Color(red: 0.14, green: 0.09, blue: 0.16)],
+        [.indigo.opacity(0.7), Theme.panel], [.brown, Theme.panel]
+    ]
+    private var paletteIndex: Int {
+        Int((index ?? video.id.hashValue).magnitude % UInt(Self.palette.count))
     }
     var body: some View {
         GeometryReader { bounds in
             let url = URL(string: video.poster).flatMap { $0.scheme == nil ? nil : $0 }
             let isSVG = url?.pathExtension.lowercased() == "svg"
             let request = isSVG ? nil : url.flatMap { PosterThumbnailRequest(url: $0, size: bounds.size, scale: displayScale) }
+            let loader = PosterThumbnailLoader.shared
+            let cached = request.flatMap { loader.cachedThumbnail(for: $0) }
             ZStack {
                 if isSVG {
                     AsyncImage(url: url) { $0.resizable().scaledToFill() } placeholder: { placeholder }
-                } else if let thumbnail, thumbnail.url == url {
-                    Image(decorative: thumbnail.image, scale: 1).resizable().scaledToFill()
+                } else if let image = cached ?? thumbnail.flatMap({ $0.url == url ? $0.image : nil }) {
+                    Image(decorative: image, scale: 1).resizable().scaledToFill()
                 } else {
                     placeholder
                 }
@@ -331,16 +339,20 @@ struct PosterView: View {
             .task(id: request) {
                 guard !Task.isCancelled else { return }
                 if thumbnail?.url != url { thumbnail = nil }
-                guard let request, let image = try? await PosterThumbnailLoader.shared.thumbnail(for: request),
-                      !Task.isCancelled else { return }
+                guard let request else { return }
+                let image: CGImage?
+                if let cached { image = cached }
+                else { image = try? await loader.thumbnail(for: request) }
+                guard let image, !Task.isCancelled else { return }
                 thumbnail = (request.url, image)
             }
             .onDisappear { thumbnail = nil }
         }.clipped()
     }
     private var placeholder: some View {
-        ZStack {
-            LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+        let paletteIndex = paletteIndex
+        return ZStack {
+            LinearGradient(colors: Self.palette[paletteIndex], startPoint: .topLeading, endPoint: .bottomTrailing)
             GeometryReader { geometry in
                 Circle().stroke(.white.opacity(0.08), lineWidth: 1).frame(width: geometry.size.width * 1.2).offset(x: geometry.size.width * 0.10, y: geometry.size.height * 0.18)
                 Circle().fill(.white.opacity(0.04)).frame(width: geometry.size.width * 0.8).offset(x: geometry.size.width * 0.35, y: geometry.size.height * 0.35)
@@ -348,7 +360,7 @@ struct PosterView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text(video.year.isEmpty ? "TVBOX" : video.year).font(.system(size: 10, weight: .medium, design: .monospaced)).tracking(3).foregroundStyle(.white.opacity(0.5))
                 Spacer()
-                Image(systemName: index % 2 == 0 ? "film" : "sparkles").font(.system(size: 35, weight: .ultraLight)).foregroundStyle(.white.opacity(0.6))
+                Image(systemName: paletteIndex % 2 == 0 ? "film" : "sparkles").font(.system(size: 35, weight: .ultraLight)).foregroundStyle(.white.opacity(0.6))
                 Text(video.title).font(.system(size: 24, weight: .semibold, design: .serif)).foregroundStyle(.white.opacity(0.9)).lineLimit(3)
                 Rectangle().fill(Theme.accent.opacity(0.7)).frame(width: 25, height: 2)
                 Spacer().frame(height: 25)
@@ -405,8 +417,8 @@ struct LibraryView: View {
                     EmptyViewCard(icon: history ? "clock" : "heart", title: history ? L10n.text("还没有播放记录") : L10n.text("片单等你来填满"), message: history ? L10n.text("播放一部影片，进度会自动保存在本机。") : L10n.text("在影片详情中点击收藏，就能在这里快速找到。"), action: L10n.text("去发现")) { store.section = .discover }
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 155, maximum: 210), spacing: 20)], alignment: .leading, spacing: 25) {
-                        ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                            VideoCard(video: entry.video, index: index, footnote: history ? "\(entry.episode?.name ?? "") · \(formatTime(entry.position))" : entry.site?.name ?? L10n.text("视频直链 / 演示")) { store.show(entry.video, site: entry.site, resume: history ? entry : nil) }
+                        ForEach(entries) { entry in
+                            VideoCard(video: entry.video, footnote: history ? "\(entry.episode?.name ?? "") · \(formatTime(entry.position))" : entry.site?.name ?? L10n.text("视频直链 / 演示")) { store.show(entry.video, site: entry.site, resume: history ? entry : nil) }
                                 .contextMenu {
                                     Button(history ? L10n.text("从记录中打开") : L10n.text("查看详情")) { store.show(entry.video, site: entry.site, resume: history ? entry : nil) }
                                     if !history { Button(L10n.text("取消收藏"), role: .destructive) { store.toggleFavorite(entry.video, site: entry.site) } }

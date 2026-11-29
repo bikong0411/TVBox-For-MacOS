@@ -19,6 +19,8 @@ import UniformTypeIdentifiers
         #expect(grid.width == 192 && grid.height == 288)
         #expect((341...342).contains(detail.width) && detail.height == 512)
         #expect(try await loader.thumbnail(for: resized) === grid)
+        #expect(loader.cachedThumbnail(for: resized) === grid)
+        #expect(loader.cachedThumbnail(for: large) === detail)
         #expect(PosterFixtureProtocol.counts(for: url).started == 1)
     }
 

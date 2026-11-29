@@ -5,12 +5,19 @@ import Testing
 private actor CSPFixture: CSPTransport {
     struct Call: Sendable { let key: String; let command: CSPCommand; let arguments: [String: String] }
     private var received: [Call] = []
+    private let recommendationsInHome: Bool
+    init(recommendationsInHome: Bool = false) { self.recommendationsInHome = recommendationsInHome }
     func calls() -> [Call] { received }
     func invoke(site: Site, command: CSPCommand, arguments: [String: String]) async throws -> Data {
         received.append(Call(key: site.key, command: command, arguments: arguments))
         let value: String
         switch command {
-        case .home: value = #"{"class":[{"type_id":"films","type_name":"测试分类"}]}"#
+        case .home:
+            if recommendationsInHome {
+                value = #"{"class":[{"type_id":"films","type_name":"测试分类"}],"list":[{"vod_id":"film:42","vod_name":"公开测试片"}]}"#
+            } else {
+                value = #"{"class":[{"type_id":"films","type_name":"测试分类"}]}"#
+            }
         case .homeVideo, .category, .search: value = #"{"list":[{"vod_id":"film:42","vod_name":"公开测试片"}],"page":2,"pagecount":3}"#
         case .detail: value = #"{"list":[{"vod_id":"film:42","vod_name":"公开测试片","vod_play_from":"测试线路","vod_play_url":"第1集$opaque:episode$token"}]}"#
         case .player: value = #"{"url":"https://video.invalid/clip.mp4","parse":0,"header":{"User-Agent":"Spider fixture","referer":"https://site.invalid/"}}"#
@@ -52,6 +59,22 @@ private actor CSPFixture: CSPTransport {
         let calls = await fixture.calls()
         #expect(calls.map(\.command) == [.home, .homeVideo, .search])
         #expect(calls[2].arguments["query"] == "公开测试片" && calls[2].arguments["page"] == "3")
+    }
+    @Test(arguments: [false, true]) func browsingHomeUsesOneHomeCallAndLaterPagesReuseCategories(homeHasVideos: Bool) async throws {
+        let fixture = CSPFixture(recommendationsInHome: homeHasVideos)
+        let service = TVService(csp: fixture)
+        var library = SourceLibrary()
+        _ = try library.add(Configuration(name: "Fixture", location: "https://source.invalid/config.json", sites: [site()]), target: .vod)
+        let source = try #require(library.activeVOD)
+        let siteID = try #require(source.configuration.sites.first?.key)
+        let home = try await service.catalogRefreshingCSP(source: source, siteID: siteID, category: nil, search: "", page: 1)
+        #expect(home.catalog.videos.map(\.id) == ["film:42"])
+        #expect(home.categories?.map(\.id) == ["films"])
+        let page = try await service.catalogRefreshingCSP(source: source, siteID: siteID, category: "films", search: "", page: 2,
+                                                          knownCategories: home.categories)
+        #expect(page.catalog.page == 2 && page.categories == home.categories)
+        let commands = await fixture.calls().map(\.command)
+        #expect(commands == (homeHasVideos ? [.home, .category] : [.home, .homeVideo, .category]))
     }
     @Test(arguments: [false, true]) func noHomeRecommendationsStillLoadsTheFirstCategory(fails: Bool) async throws {
         let fixture = CategoriesOnlyFixture(fails: fails)

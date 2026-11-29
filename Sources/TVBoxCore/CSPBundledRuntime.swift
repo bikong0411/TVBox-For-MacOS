@@ -1,5 +1,29 @@
 #if os(macOS)
 import Foundation
+import OSLog
+
+private struct CSPHostStartup: Sendable {
+    let connection: CSPWorkerConnection
+    let phases: Phases?
+
+    struct Phases: Sendable {
+        let verifyMS: UInt64
+        let storageMS: UInt64
+        let networkMS: UInt64
+        let vmStartedNS: UInt64
+
+        init?(_ fields: [String: String]) {
+            guard let verifyMS = fields["verifyMS"].flatMap(UInt64.init),
+                  let storageMS = fields["storageMS"].flatMap(UInt64.init),
+                  let networkMS = fields["networkMS"].flatMap(UInt64.init),
+                  let vmStartedNS = fields["vmStartedNS"].flatMap(UInt64.init) else { return nil }
+            self.verifyMS = verifyMS
+            self.storageMS = storageMS
+            self.networkMS = networkMS
+            self.vmStartedNS = vmStartedNS
+        }
+    }
+}
 
 /// Owns a supervisor through an anonymous pipe. Closing it requests graceful
 /// Android shutdown; EOF also reaches the supervisor if the application crashes.
@@ -8,10 +32,10 @@ private final class CSPHostProcess: @unchecked Sendable {
     private let process = Process()
     private let input = Pipe(), output = Pipe()
     private var buffer = Data()
-    private var answer: Result<CSPWorkerConnection, Error>?
+    private var answer: Result<CSPHostStartup, Error>?
     private var stopped = false
     var running: Bool { process.isRunning }
-    var result: Result<CSPWorkerConnection, Error>? { lock.lock(); defer { lock.unlock() }; return answer }
+    var result: Result<CSPHostStartup, Error>? { lock.lock(); defer { lock.unlock() }; return answer }
     init(executable: URL, assets: URL, storage: URL) throws {
         process.executableURL = executable
         process.standardInput = input; process.standardOutput = output; process.standardError = FileHandle.nullDevice
@@ -53,7 +77,8 @@ private final class CSPHostProcess: @unchecked Sendable {
                 throw TVError.message(message)
             }
             guard let text = object["endpoint"], let endpoint = URL(string: text), let token = object["token"] else { throw TVError.message("运行时启动响应无效。") }
-            answer = .success(try CSPWorkerConnection(endpoint: endpoint, token: token))
+            let connection = try CSPWorkerConnection(endpoint: endpoint, token: token)
+            answer = .success(CSPHostStartup(connection: connection, phases: CSPHostStartup.Phases(object)))
         } catch { answer = .failure(error) }
         buffer.removeAll()
     }
@@ -72,9 +97,11 @@ private final class CSPHostOwner: @unchecked Sendable {
 }
 
 public actor CSPBundledRuntime: CSPRuntimeProvider {
+    private static let startupLog = Logger(subsystem: "local.tvboxmac", category: "CSPStartup")
     private let assets: URL
     private let storage: URL
     private let deadline: TimeInterval
+    private let preferWorkerRestart: Bool
     private var host: CSPHostProcess?
     private var hash: String?
     private var active: CSPWorkerConnection?
@@ -85,8 +112,8 @@ public actor CSPBundledRuntime: CSPRuntimeProvider {
     private let session: URLSession
     private nonisolated let owner = CSPHostOwner()
     public nonisolated let available: Bool
-    public init(assets: URL, storage: URL, startupTimeout: TimeInterval? = nil) {
-        self.assets = assets; self.storage = storage
+    public init(assets: URL, storage: URL, startupTimeout: TimeInterval? = nil, preferWorkerRestart: Bool = false) {
+        self.assets = assets; self.storage = storage; self.preferWorkerRestart = preferWorkerRestart
         #if arch(x86_64)
         deadline = startupTimeout ?? 900
         #else
@@ -105,9 +132,35 @@ public actor CSPBundledRuntime: CSPRuntimeProvider {
         pending = (UUID(), Task { try await self.launch(nil) })
     }
 
+    public func prewarm() async -> Bool {
+        await prepare()
+        guard let pending else { return active != nil && host?.running == true }
+        let worker = try? await pending.task.value
+        if self.pending?.id == pending.id { self.pending = nil }
+        return worker != nil
+    }
+
     public func renewConnection(componentHash: String, replacing previous: CSPWorkerConnection) async throws -> CSPWorkerConnection {
-        if pending == nil, hash == componentHash, active?.token == previous.token { active = nil }
+        if pending == nil, hash == componentHash, active?.token == previous.token, active?.instanceID == previous.instanceID { active = nil }
         return try await connection(componentHash: componentHash)
+    }
+
+    public func recoverAfterSearchTimeout(_ previous: CSPWorkerConnection) async {
+        guard preferWorkerRestart, let instance = previous.instanceID, let currentHost = host,
+              active?.token == previous.token, active?.instanceID == instance else { return }
+        // The watchdog will restart the timed-out Worker inside this guest.
+        // Wait for a fresh generation before the next queued search uses it.
+        lastHealthy = nil
+        #if arch(x86_64)
+        let wait: Duration = .seconds(8)
+        #else
+        let wait: Duration = .seconds(3)
+        #endif
+        if let restarted = await waitForWorkerRestart(previous, instance: instance, timeLimit: wait),
+           host === currentHost, active?.instanceID == instance {
+            active = restarted
+            lastHealthy = clock.now
+        }
     }
 
     public func connection(componentHash: String) async throws -> CSPWorkerConnection {
@@ -124,19 +177,28 @@ public actor CSPBundledRuntime: CSPRuntimeProvider {
             hash = componentHash
             if let lastHealthy, clock.now - lastHealthy < .seconds(2) { return active }
             for _ in 0..<2 {
-                let responded = await healthy(active)
+                let current = await runningWorker(active)
                 try Task.checkCancellation()
                 guard host === currentHost, pending == nil, hash == componentHash else {
                     return try await connection(componentHash: componentHash)
                 }
-                if responded { lastHealthy = clock.now; return active }
+                if let current { self.active = current; lastHealthy = clock.now; return current }
                 try await Task.sleep(nanoseconds: 100_000_000)
             }
             guard host === currentHost, pending == nil, hash == componentHash else {
                 return try await connection(componentHash: componentHash)
             }
         }
-        let task = Task { try await self.launch(componentHash) }
+        let previous = preferWorkerRestart && host?.running == true ? active : nil
+        let task = Task {
+            if let previous, let instance = previous.instanceID,
+               let restarted = await self.restartWorker(previous, instance: instance) {
+                self.active = restarted; self.hash = componentHash; self.lastHealthy = self.clock.now
+                return restarted
+            }
+            try Task.checkCancellation()
+            return try await self.launch(componentHash)
+        }
         let identifier = UUID(); pending = (identifier, task)
         do {
             let result = try await task.value
@@ -144,7 +206,7 @@ public actor CSPBundledRuntime: CSPRuntimeProvider {
             try Task.checkCancellation(); return result
         } catch { if pending?.id == identifier { pending = nil }; throw error }
     }
-    private func healthy(_ connection: CSPWorkerConnection) async -> Bool {
+    private func runningWorker(_ connection: CSPWorkerConnection) async -> CSPWorkerConnection? {
         var request = URLRequest(url: connection.endpoint.appendingPathComponent("health"), timeoutInterval: 1)
         request.setValue("Bearer " + connection.token, forHTTPHeaderField: "Authorization")
         let result: (Data, URLResponse)
@@ -156,7 +218,7 @@ public actor CSPBundledRuntime: CSPRuntimeProvider {
                 print("CSP test local health:", failure.domain, failure.code)
             }
             #endif
-            return false
+            return nil
         }
         let (data, response) = result
         #if DEBUG
@@ -166,8 +228,32 @@ public actor CSPBundledRuntime: CSPRuntimeProvider {
         #endif
         guard
               (response as? HTTPURLResponse)?.statusCode == 200, data.count < 4096,
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
-        return object["protocol"] as? Int == 1 && object["runtime"] as? String == "android-art"
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              object["protocol"] as? Int == 1, object["runtime"] as? String == "android-art" else { return nil }
+        let instance = (object["instance"] as? String).flatMap(UUID.init(uuidString:))
+        return try? CSPWorkerConnection(endpoint: connection.endpoint, token: connection.token, instanceID: instance)
+    }
+
+    private func restartWorker(_ connection: CSPWorkerConnection, instance: UUID) async -> CSPWorkerConnection? {
+        var request = URLRequest(url: connection.endpoint.appendingPathComponent("restart-worker"), timeoutInterval: 2)
+        request.httpMethod = "POST"
+        request.setValue("Bearer " + connection.token, forHTTPHeaderField: "Authorization")
+        guard let (_, response) = try? await session.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        #if arch(x86_64)
+        let wait: Duration = .seconds(22)
+        #else
+        let wait: Duration = .seconds(8)
+        #endif
+        return await waitForWorkerRestart(connection, instance: instance, timeLimit: wait)
+    }
+    private func waitForWorkerRestart(_ connection: CSPWorkerConnection, instance: UUID, timeLimit: Duration) async -> CSPWorkerConnection? {
+        let deadline = clock.now + timeLimit
+        while clock.now < deadline, !Task.isCancelled, host?.running == true {
+            if let current = await runningWorker(connection), let next = current.instanceID, next != instance { return current }
+            try? await Task.sleep(for: .milliseconds(160))
+        }
+        return nil
     }
     private func launch(_ componentHash: String?) async throws -> CSPWorkerConnection {
         diagnosticCount = 0
@@ -177,6 +263,7 @@ public actor CSPBundledRuntime: CSPRuntimeProvider {
         while old?.running == true && Date() < stoppedBy { try await Task.sleep(nanoseconds: 100_000_000) }
         guard old?.running != true else { throw TVError.message("爬虫运行时正在结束上一次连接，请稍后重试。") }
         try Task.checkCancellation()
+        let started = DispatchTime.now().uptimeNanoseconds
         let next = try CSPHostProcess(executable: assets.appendingPathComponent("CSPRuntimeHost"), assets: assets, storage: storage)
         host = next; owner.set(next)
         do {
@@ -184,9 +271,11 @@ public actor CSPBundledRuntime: CSPRuntimeProvider {
             while Date() < timeout {
                 try Task.checkCancellation()
                 if let result = next.result {
-                    let connection = try result.get()
-                    if await healthy(connection) {
-                        active = connection; hash = componentHash; lastHealthy = clock.now; return connection
+                    let startup = try result.get()
+                    if let worker = await runningWorker(startup.connection) {
+                        try Task.checkCancellation()
+                        logStartup(startup.phases, started: started)
+                        active = worker; hash = componentHash; lastHealthy = clock.now; return worker
                     }
                 }
                 guard next.running else { throw TVError.message("内置爬虫运行时已退出，请重试。") }
@@ -194,6 +283,25 @@ public actor CSPBundledRuntime: CSPRuntimeProvider {
             }
             throw TVError.message("内置爬虫运行时启动超时。首次启动或 Intel 机型需要更长时间，请稍后重试。")
         } catch { next.stop(); throw error }
+    }
+
+    private func logStartup(_ phases: CSPHostStartup.Phases?, started: UInt64) {
+        let ready = DispatchTime.now().uptimeNanoseconds
+        let totalMS = (ready - started) / 1_000_000
+        let runtime = preferWorkerRestart ? "search" : "foreground"
+        if let phases, (started...ready).contains(phases.vmStartedNS) {
+            let guestMS = (ready - phases.vmStartedNS) / 1_000_000
+            Self.startupLog.info("CSP \(runtime, privacy: .public) ready total_ms=\(totalMS, privacy: .public) verify_ms=\(phases.verifyMS, privacy: .public) storage_ms=\(phases.storageMS, privacy: .public) network_ms=\(phases.networkMS, privacy: .public) guest_and_health_ms=\(guestMS, privacy: .public)")
+        } else {
+            Self.startupLog.info("CSP \(runtime, privacy: .public) ready total_ms=\(totalMS, privacy: .public)")
+        }
+    }
+
+    public func suspend() async {
+        guard !Task.isCancelled else { return }
+        pending?.task.cancel(); pending = nil
+        active = nil; hash = nil; lastHealthy = nil
+        host?.stop()
     }
     /// Synchronous so app termination never leaves the parent pipe open.
     /// The supervisor performs bounded graceful shutdown independently.

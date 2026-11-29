@@ -111,6 +111,7 @@ func run() throws {
     guard let line = readLine(), line.utf8.count < 8192,
           let data = line.data(using: .utf8), let request = try? JSONDecoder().decode(Request.self, from: data),
           request.assets.hasPrefix("/"), request.storage.hasPrefix("/") else { throw HostFailure.invalidRequest }
+    let verificationStarted = DispatchTime.now().uptimeNanoseconds
     let assets = URL(fileURLWithPath: request.assets, isDirectory: true)
     guard let bytes = try? Data(contentsOf: assets.appendingPathComponent("manifest.json")), bytes.count < 65536,
           let manifest = try? JSONDecoder().decode(Manifest.self, from: bytes), manifest.version == 1 else { throw HostFailure.missingAssets }
@@ -125,6 +126,7 @@ func run() throws {
         guard let expected = manifest.files[name], expected.count == 64,
               (try? digest(assets.appendingPathComponent(name))) == expected else { throw HostFailure.invalidAssets }
     }
+    let storageStarted = DispatchTime.now().uptimeNanoseconds
     let storage = URL(fileURLWithPath: request.storage, isDirectory: true)
     try files.createDirectory(at: storage, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     lockFD = open(storage.appendingPathComponent("runtime.lock").path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
@@ -134,6 +136,7 @@ func run() throws {
         do { try files.copyItem(at: assets.appendingPathComponent("data-template.qcow2"), to: disk); try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: disk.path) }
         catch { throw HostFailure.storage }
     }
+    let networkStarted = DispatchTime.now().uptimeNanoseconds
     // A short Unix socket path is required on macOS. The directory is private,
     // randomly named and contains no host-folder shares or user documents.
     let work = URL(fileURLWithPath: "/private/tmp/tvbox-csp-" + UUID().uuidString, isDirectory: true)
@@ -168,8 +171,15 @@ func run() throws {
         arguments[index+1] = arguments[index+1].replacingOccurrences(of: "loglevel=1", with: "loglevel=6 printk.devkmsg=on")
     }
     let diagnostic = CommandLine.arguments.contains("--diagnostics") ? storage.appendingPathComponent("test-console-private.log") : nil
+    let vmStarted = DispatchTime.now().uptimeNanoseconds
     _ = try start(assets.appendingPathComponent(executable), arguments, work: work, input: serial, diagnostic: diagnostic)
-    emit(["endpoint": "http://127.0.0.1:\(workerPort)", "token": token])
+    emit([
+        "endpoint": "http://127.0.0.1:\(workerPort)", "token": token,
+        "verifyMS": String((storageStarted - verificationStarted) / 1_000_000),
+        "storageMS": String((networkStarted - storageStarted) / 1_000_000),
+        "networkMS": String((vmStarted - networkStarted) / 1_000_000),
+        "vmStartedNS": String(vmStarted)
+    ])
     // readLine blocks only this helper. Parent exit closes the pipe even when
     // TVBox cannot run its normal termination handlers.
     var input = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)

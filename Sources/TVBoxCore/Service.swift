@@ -5,11 +5,16 @@ public struct TVService {
     private let csp: (any CSPTransport)?
     public init(session: URLSession = .shared, csp: (any CSPTransport)? = nil) { self.session = session; self.csp = csp }
     public func supports(_ site: Site) -> Bool { site.supported || (site.type == 3 && site.csp != nil && csp != nil) }
-    private func spider(_ site: Site, _ command: CSPCommand, _ arguments: [String: String] = [:]) async throws -> Data {
+    private func spider(_ site: Site, _ command: CSPCommand, _ arguments: [String: String] = [:], backgroundSearch: Bool = false) async throws -> Data {
         guard site.type == 3, site.csp != nil else { throw TVError.message("此 CSP 接口缺少有效的爬虫组件信息，请刷新配置。") }
         guard let csp else { throw TVError.message("爬虫运行组件尚未就绪，请在配置管理中检查运行环境。") }
         try Task.checkCancellation()
-        let data = try await csp.invoke(site: site, command: command, arguments: arguments)
+        let data: Data
+        if backgroundSearch {
+            data = try await csp.invokeForSearch(site: site, command: command, arguments: arguments)
+        } else {
+            data = try await csp.invoke(site: site, command: command, arguments: arguments)
+        }
         try Task.checkCancellation()
         guard data.count <= 8 * 1024 * 1024 else { throw TVError.message("爬虫接口返回的数据过大。") }
         return data
@@ -58,15 +63,24 @@ public struct TVService {
     /// A checksum change can mean the saved subscription is older than its
     /// unversioned JAR. Refresh that subscription once, never trust the observed
     /// hash as a replacement, and return staged metadata only after success.
-    public func catalogRefreshingCSP(source: SavedVODSource, siteID: String, category: String?, search: String, page: Int) async throws -> (catalog: Catalog, categories: [Category]?, refreshed: SavedVODSource?) {
+    public func catalogRefreshingCSP(source: SavedVODSource, siteID: String, category: String?, search: String, page: Int,
+                                     knownCategories: [Category]? = nil) async throws -> (catalog: Catalog, categories: [Category]?, refreshed: SavedVODSource?) {
         guard let site = source.runtimeSite(siteID) else { throw CSPFailure.interfaceChanged }
-        func load(_ site: Site) async throws -> (Catalog, [Category]?) {
+        func load(_ site: Site, knownCategories: [Category]?) async throws -> (Catalog, [Category]?) {
+            if site.requiresCSP, (category ?? "").isEmpty, search.isEmpty {
+                let result = try await catalog(site: site, category: category, search: search, page: page)
+                return (result, result.categories.isEmpty && page > 1 ? knownCategories : result.categories)
+            }
+            if let knownCategories {
+                let result = try await catalog(site: site, category: category, search: search, page: page)
+                return (result, result.categories.isEmpty ? knownCategories : result.categories)
+            }
             async let groups = try? categories(site: site)
             let result = try await catalog(site: site, category: category, search: search, page: page)
             return (result, await groups)
         }
         do {
-            let result = try await load(site)
+            let result = try await load(site, knownCategories: knownCategories)
             return (result.0, result.1, nil)
         } catch CSPFailure.componentChecksumMismatch {
             try Task.checkCancellation()
@@ -78,7 +92,7 @@ public struct TVService {
             try Task.checkCancellation()
             guard let candidate = fresh.runtimeSite(siteID) else { throw CSPFailure.interfaceChanged }
             do {
-                let result = try await load(candidate)
+                let result = try await load(candidate, knownCategories: nil)
                 return (result.0, result.1, fresh)
             } catch CSPFailure.componentChecksumMismatch { throw CSPFailure.refreshedChecksumMismatch }
         }
@@ -99,10 +113,11 @@ public struct TVService {
         components.queryItems = items
         guard let url = components.url else { throw TVError.message("无法生成请求地址。") }; return url
     }
-    public func catalog(site: Site, category: String? = nil, search: String = "", page: Int = 1, timeout: TimeInterval = 25) async throws -> Catalog {
+    public func catalog(site: Site, category: String? = nil, search: String = "", page: Int = 1, timeout: TimeInterval = 25, backgroundSearch: Bool = false) async throws -> Catalog {
         if site.type == 3 {
             let command: CSPCommand = !search.isEmpty ? .search : !(category ?? "").isEmpty ? .category : .home
-            let bytes = try await spider(site, command, ["category": category ?? "", "query": search, "page": String(max(1, page))])
+            let arguments = command == .home ? [:] : ["category": category ?? "", "query": search, "page": String(max(1, page))]
+            let bytes = try await spider(site, command, arguments, backgroundSearch: backgroundSearch)
             let catalog = try Parser.catalog(bytes, base: site.csp?.configurationURL, resolveEpisodeURLs: false)
             if command == .home && catalog.videos.isEmpty {
                 var fallback = catalog
@@ -131,9 +146,9 @@ public struct TVService {
         let url = try requestURL(site: site, parameters: ["ac": "list"])
         return try Parser.catalog(await data(at: url, headers: site.headers), base: url).categories
     }
-    public func detail(video: Video, site: Site, timeout: TimeInterval = 25) async throws -> Video {
+    public func detail(video: Video, site: Site, timeout: TimeInterval = 25, backgroundSearch: Bool = false) async throws -> Video {
         if site.type == 3 {
-            let bytes = try await spider(site, .detail, ["id": video.id])
+            let bytes = try await spider(site, .detail, ["id": video.id], backgroundSearch: backgroundSearch)
             guard let detail = try Parser.catalog(bytes, base: site.csp?.configurationURL, resolveEpisodeURLs: false).videos.first else { throw TVError.message("爬虫未返回这部影片的详情。") }
             return detail
         }
@@ -188,5 +203,15 @@ public struct TVService {
             return try await csp.playback(site: site, arguments: ["flag": line.name, "id": episode.url])
         }
         return try CSPPlayback(data: JSONSerialization.data(withJSONObject: ["url": episode.url, "parse": 0]), headers: site.headers)
+    }
+
+    public func prefetchPlayback(site: Site, line: PlayLine, episode: Episode) async throws -> CSPPlayback? {
+        guard let runtime = csp as? CSPRPCTransport else { return nil }
+        return try await runtime.prefetchPlayback(site: site, arguments: ["flag": line.name, "id": episode.url])
+    }
+
+    public func beginDriveAuthorization(provider: CSPDriveProvider, playbackSite: Site, configurationSite: Site) async throws -> CSPDriveAuthorization {
+        guard let runtime = csp as? CSPRPCTransport else { throw CSPDriveAuthorization.Error.unavailable }
+        return try await runtime.beginDriveAuthorization(provider: provider, playbackSite: playbackSite, configurationSite: configurationSite)
     }
 }

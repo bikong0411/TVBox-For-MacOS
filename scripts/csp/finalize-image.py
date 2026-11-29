@@ -25,18 +25,7 @@ on property:sys.boot_completed=1
 ''')
 write(rc,'system/etc/init/tvbox-csp.rc')
 starter=scratch/'tvbox-start-worker.sh'
-starter.write_text('''#!/system/bin/sh
-# The Worker does not need a launcher or a rendered desktop. Wait for the
-# activity Binder service, rather than waiting for launcher idle / boot complete.
-for attempt in $(seq 1 360); do
-    if service check activity 2>/dev/null | grep -q 'Service activity: found'; then
-        result="$(am start --user 0 -n local.tvbox.csp/.WorkerActivity --es token "$(getprop ro.boot.tvbox_csp_token)" 2>&1)"
-        case "$result" in *Error*|*Exception*) ;; *) exit 0 ;; esac
-    fi
-    sleep 2
-done
-exit 1
-''')
+starter.write_bytes(Path(__file__).with_name('worker-watchdog.sh').read_bytes())
 write(starter,'system/etc/tvbox-start-worker.sh',mode=0o100644)
 # QEMU exposes Ethernet. Advertising nonexistent Wi-Fi / Bluetooth hardware
 # makes the framework start unrelated HALs and wait for them under emulation.

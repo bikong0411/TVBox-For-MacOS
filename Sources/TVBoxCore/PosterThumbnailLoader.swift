@@ -26,11 +26,28 @@ public struct PosterThumbnailRequest: Hashable, Sendable {
 
 public actor PosterThumbnailLoader {
     public static let shared = PosterThumbnailLoader()
-    private final class CachedThumbnail {
-        let image: CGImage
-        let expires = ContinuousClock.now.advanced(by: .seconds(300))
+    private final class ThumbnailCache: @unchecked Sendable {
+        private final class Entry {
+            let image: CGImage
+            let expires = ContinuousClock.now.advanced(by: .seconds(300))
+            init(_ image: CGImage) { self.image = image }
+        }
 
-        init(_ image: CGImage) { self.image = image }
+        // NSCache synchronizes concurrent lookups and inserts.
+        private let entries = NSCache<NSString, Entry>()
+        init() {
+            entries.totalCostLimit = 64 * 1024 * 1024
+            entries.countLimit = 200
+        }
+
+        func image(for request: PosterThumbnailRequest) -> CGImage? {
+            guard let entry = entries.object(forKey: request.cacheKey), entry.expires > ContinuousClock.now else { return nil }
+            return entry.image
+        }
+
+        func store(_ image: CGImage, for request: PosterThumbnailRequest) {
+            entries.setObject(Entry(image), forKey: request.cacheKey, cost: image.bytesPerRow * image.height)
+        }
     }
 
     private struct Waiter {
@@ -45,20 +62,26 @@ public actor PosterThumbnailLoader {
     }
 
     private let session: URLSession
-    private let thumbnails = NSCache<NSString, CachedThumbnail>()
+    private nonisolated let thumbnails = ThumbnailCache()
     private var downloads: [URL: Download] = [:]
+    private static let decodeQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+        return queue
+    }()
 
     public init(session: URLSession = .shared) {
         self.session = session
-        thumbnails.totalCostLimit = 64 * 1024 * 1024
-        thumbnails.countLimit = 200
+    }
+
+    public nonisolated func cachedThumbnail(for request: PosterThumbnailRequest) -> CGImage? {
+        thumbnails.image(for: request)
     }
 
     public func thumbnail(for request: PosterThumbnailRequest) async throws -> CGImage {
         try Task.checkCancellation()
-        if let cached = thumbnails.object(forKey: request.cacheKey), cached.expires > ContinuousClock.now {
-            return cached.image
-        }
+        if let cached = cachedThumbnail(for: request) { return cached }
 
         let waiterID = UUID()
         let image: CGImage = try await withTaskCancellationHandler {
@@ -77,9 +100,9 @@ public actor PosterThumbnailLoader {
                     do {
                         let data = try await imageData(at: request.url)
                         try Task.checkCancellation()
-                        finish(.success(data), url: request.url, id: id)
+                        await finishDecoding(data, url: request.url, id: id)
                     } catch {
-                        finish(.failure(error), url: request.url, id: id)
+                        fail(error, url: request.url, id: id)
                     }
                 }
                 downloads[request.url] = Download(id: id, task: task, waiters: [waiterID: waiter])
@@ -108,20 +131,28 @@ public actor PosterThumbnailLoader {
         waiter.continuation.resume(throwing: CancellationError())
     }
 
-    private func finish(_ result: Result<Data, Error>, url: URL, id: UUID) {
+    private func fail(_ error: Error, url: URL, id: UUID) {
         guard downloads[url]?.id == id, let download = downloads.removeValue(forKey: url) else { return }
-        // Each URL is fetched once even when the grid and the detail view need
-        // different dimensions. Decode each requested size once, off the UI actor.
-        let groups = Dictionary(grouping: download.waiters.values, by: \.request)
-        for (request, waiters) in groups {
-            let thumbnail = result.flatMap { data in Result {
-                guard let image = Self.decode(data, for: request) else {
-                    throw URLError(.cannotDecodeContentData)
-                }
-                thumbnails.setObject(CachedThumbnail(image), forKey: request.cacheKey, cost: image.bytesPerRow * image.height)
-                return image
-            } }
-            for waiter in waiters { waiter.continuation.resume(with: thumbnail) }
+        for waiter in download.waiters.values { waiter.continuation.resume(throwing: error) }
+    }
+
+    private func finishDecoding(_ data: Data, url: URL, id: UUID) async {
+        while let download = downloads[url], download.id == id,
+              let request = download.waiters.values.map(\.request).min(by: { $0.pixelWidth * $0.pixelHeight < $1.pixelWidth * $1.pixelHeight }) {
+            let image: CGImage? = await withCheckedContinuation { continuation in
+                Self.decodeQueue.addOperation { continuation.resume(returning: Self.decode(data, for: request)) }
+            }
+            // Keep the download registered while pixels are decoded. Views joining
+            // during the decode can use these bytes, even at another size.
+            guard var current = downloads[url], current.id == id else { return }
+            let waiters = current.waiters.filter { $0.value.request == request }
+            if !waiters.isEmpty, let image { thumbnails.store(image, for: request) }
+            for (waiterID, waiter) in waiters {
+                current.waiters.removeValue(forKey: waiterID)
+                if let image { waiter.continuation.resume(returning: image) }
+                else { waiter.continuation.resume(throwing: URLError(.cannotDecodeContentData)) }
+            }
+            downloads[url] = current.waiters.isEmpty ? nil : current
         }
     }
 

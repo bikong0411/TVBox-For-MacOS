@@ -16,6 +16,7 @@ struct TVBoxMacApp: App {
             ContentView().environmentObject(store).preferredColorScheme(.dark)
                 .frame(minWidth: 960, minHeight: 660)
                 .onAppear { delegate.store = store }
+                .task(priority: .utility) { await store.prewarmSearchAfterLaunch() }
                 .onOpenURL { url in
                     if ["json", "m3u", "m3u8", "txt"].contains(url.pathExtension.lowercased()) { Task { await store.importURL(url.absoluteString) } }
                     else { _ = store.playDirect(url.absoluteString) }

@@ -39,16 +39,117 @@ public struct VODSearchSource: Identifiable, Hashable, Sendable {
         }
         return keys.flatMap { groups[$0, default: []] }
     }
+
+    public static func prioritized(_ sources: [Self], preferred site: Site?) -> [Self] {
+        guard let site else { return sources }
+        let component = site.csp?.component
+        func preferred(_ source: Self) -> Bool {
+            source.id == site.id || (component != nil && source.site.csp?.component == component)
+        }
+        return sources.filter(preferred) + sources.filter { !preferred($0) }
+    }
 }
 
 public struct VODSearchHit: Identifiable, Hashable, Sendable {
     public let video: Video
     public let source: VODSearchSource
+    public let playbackCheckedAt: Date?
     public var id: String { source.id + "|" + video.id }
 
-    public init(video: Video, source: VODSearchSource) {
+    public init(video: Video, source: VODSearchSource, playbackCheckedAt: Date? = nil) {
         self.video = video
         self.source = source
+        self.playbackCheckedAt = playbackCheckedAt
+    }
+
+    public func hasRecentPlaybackCheck(for site: Site, now: Date = Date()) -> Bool {
+        guard source.site == site, let playbackCheckedAt else { return false }
+        return playbackCheckedAt.addingTimeInterval(120) > now
+    }
+}
+
+public struct VODSearchResultIndex {
+    public struct Group: Identifiable, Equatable, Sendable {
+        public let id: String
+        public let alternatives: [VODSearchHit]
+    }
+
+    private var groups: [String: Group] = [:]
+    private var titlesBySource: [String: Set<String>] = [:]
+    private var sources: [String: VODSearchSource] = [:]
+    private var orderedTitles: [String] = []
+    private var orderedGroups: [Group] = []
+    private var orderedSources: [VODSearchSource] = []
+    private var titlesChanged = false
+    private var groupsChanged = false
+    private var sourcesChanged = false
+
+    public init() {}
+
+    public mutating func replace(_ source: VODSearchSource, with hits: [VODSearchHit]) {
+        var seen = Set<String>()
+        let incoming = Dictionary(grouping: hits.filter { seen.insert($0.id).inserted }) { VODMatch.titleKey($0.video) }
+        let newTitles = Set(incoming.keys)
+        let previous = titlesBySource[source.id] ?? []
+        titlesBySource[source.id] = newTitles.isEmpty ? nil : newTitles
+        let visibleSource = newTitles.isEmpty ? nil : source
+        if sources[source.id] != visibleSource {
+            sources[source.id] = visibleSource
+            sourcesChanged = true
+        }
+        for title in previous.union(newTitles) {
+            let old = groups[title]?.alternatives ?? []
+            let added = incoming[title] ?? []
+            guard added != old.filter({ $0.source.id == source.id }) else { continue }
+            let alternatives = (old.filter { $0.source.id != source.id } + added).sorted {
+                ($0.source.name, $0.id) < ($1.source.name, $1.id)
+            }
+            if old.isEmpty != alternatives.isEmpty { titlesChanged = true }
+            groups[title] = alternatives.isEmpty ? nil : Group(id: title, alternatives: alternatives)
+            groupsChanged = true
+        }
+    }
+
+    public mutating func snapshot() -> (groups: [Group], sources: [VODSearchSource]) {
+        if titlesChanged { orderedTitles = groups.keys.sorted(); titlesChanged = false }
+        if groupsChanged { orderedGroups = orderedTitles.compactMap { groups[$0] }; groupsChanged = false }
+        if sourcesChanged { orderedSources = sources.values.sorted { ($0.name, $0.id) < ($1.name, $1.id) }; sourcesChanged = false }
+        return (orderedGroups, orderedSources)
+    }
+}
+
+public struct VODSearchHistory {
+    private struct Entry {
+        let score: TimeInterval
+        let expires: ContinuousClock.Instant
+    }
+
+    private let clock = ContinuousClock()
+    private var entries: [Site: Entry] = [:]
+
+    public init() {}
+
+    public mutating func record(_ source: VODSearchSource, elapsed: TimeInterval, resultCount: Int?) {
+        let now = clock.now
+        let old = entries[source.site].flatMap { $0.expires > now ? $0.score : nil }
+        // Leave untried sources in the middle. An empty response is still a successful search.
+        let score = resultCount.map { min(elapsed, 18) + ($0 == 0 ? 2 : 0) } ?? 25
+        if entries.count >= 2048 {
+            entries = entries.filter { $0.value.expires > now }
+            if entries.count >= 2048, let oldest = entries.min(by: { $0.value.expires < $1.value.expires }) {
+                entries.removeValue(forKey: oldest.key)
+            }
+        }
+        entries[source.site] = Entry(score: old.map { 0.6 * $0 + 0.4 * score } ?? score, expires: now + .seconds(600))
+    }
+
+    public func ranked(_ sources: [VODSearchSource]) -> [VODSearchSource] {
+        let now = clock.now
+        return sources.map { source in
+            let entry = entries[source.site]
+            let score = entry.flatMap { $0.expires > now ? $0.score : nil } ?? 5
+            return (source, score)
+        }.sorted { $0.1 < $1.1 }.map(\.0)
     }
 }
 
@@ -178,17 +279,23 @@ public enum VODMatch {
     }
 }
 
+private enum VODSearchEvent: Sendable {
+    case catalog(VODSearchSource, [Video])
+    case completed(VODSearchSource, [VODSearchHit], success: Bool, verification: Bool)
+}
+
 public extension TVService {
     /// Look for alternatives in batches of ten, publishing results as each
     /// interface finishes. A batch with a match ends the search.
     func searchPlaybackSources(_ sources: [VODSearchSource], for playback: VODPlaybackSearch,
                                availability: VODAvailability, hasResults: @MainActor () -> Bool,
+                               onCatalog: (@MainActor (VODSearchSource, TimeInterval, Int?) -> Void)? = nil,
                                onSource: @MainActor (VODSearchSource, [VODSearchHit]) -> Void) async {
         let batchSize = 10
         for start in stride(from: 0, to: sources.count, by: batchSize) {
             guard !Task.isCancelled else { return }
             let batch = sources[start..<min(start + batchSize, sources.count)]
-            await searchAcrossSources(Array(batch), query: playback.video.title, availability: availability, matching: playback) { source, hits, _ in
+            await searchAcrossSources(Array(batch), query: playback.video.title, availability: availability, matching: playback, onCatalog: onCatalog) { source, hits, _ in
                 onSource(source, hits)
             }
             if await hasResults() { return }
@@ -198,36 +305,53 @@ public extension TVService {
     /// Search the first result page of each interface, publishing as it finishes.
     func searchAcrossSources(_ sources: [VODSearchSource], query: String, availability: VODAvailability,
                               matching playback: VODPlaybackSearch? = nil,
+                              onCatalog: (@MainActor (VODSearchSource, TimeInterval, Int?) -> Void)? = nil,
                               onPreview: (@MainActor (VODSearchSource, [VODSearchHit]) -> Void)? = nil,
                               onSource: @MainActor (VODSearchSource, [VODSearchHit], Bool) -> Void) async {
         let candidates = sources.filter { $0.site.searchable && supports($0.site) }
         let maxConcurrentSources = 8
         let crawlers = VODSearchSource.groupingCrawlers(in: candidates)
-        await withTaskGroup(of: (VODSearchSource, [VODSearchHit], Bool).self) { group in
+        await withTaskGroup(of: VODSearchEvent.self) { group in
             var direct = candidates.lazy.filter { !$0.site.requiresCSP }.makeIterator()
             var crawler = crawlers.makeIterator()
+            var toVerify: ArraySlice<(VODSearchSource, [Video])> = []
+            var verifying = 0
+            func enqueueVerification() {
+                guard verifying < 4, let (source, videos) = toVerify.popFirst() else { return }
+                verifying += 1
+                group.addTask {
+                    let checked = await self.checkedCatalogVideos(videos, site: source.site, availability: availability, probeLimit: 4)
+                    return .completed(source, checked.map { VODSearchHit(video: $0, source: source) }, success: true, verification: true)
+                }
+            }
             func enqueue(_ source: VODSearchSource) {
                 group.addTask {
+                    let began = ProcessInfo.processInfo.systemUptime
+                    let catalog: Catalog
                     do {
-                        let catalog = try await self.catalog(site: source.site, search: query, timeout: playback == nil ? 25 : 5)
-                        let checked: [Video]
-                        if let playback {
-                            checked = await self.playbackCandidate(in: catalog.videos, site: source.site,
-                                                                   matching: playback, availability: availability).map { [$0] } ?? []
-                        } else {
-                            if source.site.supported, let onPreview {
-                                let preview = await self.catalogPreview(catalog.videos, site: source.site, availability: availability)
-                                try Task.checkCancellation()
-                                if !preview.isEmpty {
-                                    await onPreview(source, preview.map { VODSearchHit(video: $0, source: source) })
-                                }
-                            }
-                            checked = await self.checkedCatalogVideos(catalog.videos, site: source.site, availability: availability, probeLimit: 4)
-                        }
-                        return (source, checked.map { VODSearchHit(video: $0, source: source) }, true)
+                        catalog = try await self.catalog(site: source.site, search: query, timeout: playback == nil ? 8 : 5, backgroundSearch: true)
                     } catch {
-                        return (source, [], false)
+                        if !Task.isCancelled { await onCatalog?(source, ProcessInfo.processInfo.systemUptime - began, nil) }
+                        return .completed(source, [], success: false, verification: false)
                     }
+                    guard !Task.isCancelled else { return .completed(source, [], success: false, verification: false) }
+                    await onCatalog?(source, ProcessInfo.processInfo.systemUptime - began, catalog.videos.count)
+                    if let playback {
+                        let checked = await self.playbackCandidate(in: catalog.videos, site: source.site, matching: playback, availability: availability)
+                        let hits = checked.map { [VODSearchHit(video: $0, source: source, playbackCheckedAt: Date())] } ?? []
+                        return .completed(source, hits, success: true, verification: false)
+                    }
+                    if source.site.supported {
+                        if let onPreview {
+                            let preview = await self.catalogPreview(catalog.videos, site: source.site, availability: availability)
+                            if !Task.isCancelled, !preview.isEmpty {
+                                await onPreview(source, preview.map { VODSearchHit(video: $0, source: source) })
+                            }
+                        }
+                        return .catalog(source, catalog.videos)
+                    }
+                    let checked = await availability.filter(catalog.videos, site: source.site, probeLimit: 0)
+                    return .completed(source, checked.map { VODSearchHit(video: $0, source: source) }, success: true, verification: false)
                 }
             }
             // The current Android worker is shared by every JAR. Keep one
@@ -238,11 +362,21 @@ public extension TVService {
                 enqueue(source)
             }
             if let source = crawler.next() { enqueue(source) }
-            while let (source, hits, success) = await group.next() {
+            while let event = await group.next() {
                 guard !Task.isCancelled else { group.cancelAll(); break }
-                await onSource(source, hits, success)
-                guard !Task.isCancelled else { group.cancelAll(); break }
-                if let next = source.site.requiresCSP ? crawler.next() : direct.next() { enqueue(next) }
+                switch event {
+                case .catalog(let source, let videos):
+                    if let next = direct.next() { enqueue(next) }
+                    toVerify.append((source, videos))
+                    enqueueVerification()
+                case .completed(let source, let hits, let success, let verification):
+                    await onSource(source, hits, success)
+                    guard !Task.isCancelled else { group.cancelAll(); return }
+                    if verification {
+                        verifying -= 1
+                        enqueueVerification()
+                    } else if let next = source.site.requiresCSP ? crawler.next() : direct.next() { enqueue(next) }
+                }
             }
         }
     }
@@ -255,7 +389,7 @@ public extension TVService {
         let otherYear = matchingTitle.filter { VODMatch.titleKey($0) != titleKey }
         for video in exactYear + otherYear {
             guard !Task.isCancelled else { return nil }
-            let loaded = video.lines.isEmpty ? (try? await detail(video: video, site: site, timeout: 5)) : video
+            let loaded = video.lines.isEmpty ? (try? await detail(video: video, site: site, timeout: 5, backgroundSearch: true)) : video
             guard let loaded, VODMatch.sameTitle(playback.video, loaded),
                   var candidate = await availability.filter([loaded], site: site, probeLimit: 0).first else { continue }
             while !Task.isCancelled,

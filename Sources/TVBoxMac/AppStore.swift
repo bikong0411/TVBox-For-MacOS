@@ -15,6 +15,7 @@ enum Section: String, CaseIterable, Identifiable {
 }
 
 struct DetailSelection: Identifiable {
+    let presentationID = UUID()
     var video: Video
     var site: Site?
     var resume: LibraryEntry?
@@ -31,10 +32,19 @@ struct Playback {
     var isLive: Bool = false
     var catchupProgramme: Programme?
     var resolvedEpisode: Episode? = nil
-    var webMediaHeaders: [String: String]? = nil
+    var resolvedHeaders: [String: String]? = nil
     var webPageURL: URL? = nil
     var cspLease: CSPPlaybackLease? = nil
     var episode: Episode { line.episodes[index] }
+}
+
+private struct PreparedEpisode {
+    let session: UUID
+    let index: Int
+    let url: URL
+    let headers: [String: String]
+    let webPage: URL?
+    let expires: ContinuousClock.Instant
 }
 
 enum LiveSourceSort: String, CaseIterable, Identifiable {
@@ -352,11 +362,13 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     }
     @Published var showsPlaybackAuthorization = false
     @Published private(set) var playbackLoginMessage: String?
+    @Published private(set) var playbackRequiresLogin = false
 
     func showPlaybackResolutionError(_ failure: Error) {
         error = L10n.string(failure.localizedDescription)
         playbackAuthorization = failure as? CSPPlaybackAuthorization
         playbackLoginMessage = (failure as? CSPPlaybackLoginRequired)?.sourceMessage
+        playbackRequiresLogin = failure is CSPPlaybackLoginRequired
     }
     @Published var failure: PlaybackFailure?
     @Published var ready = false
@@ -368,6 +380,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     var onProgress: ((Double) -> Void)?
     var onEnd: (() -> Void)?
     var onReady: (() -> Void)?
+    var onInitialFailure: (() -> Bool)?
     private var status: NSKeyValueObservation?
     private var timeToken: Any?
     private var endToken: NSObjectProtocol?
@@ -654,6 +667,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     }
     private func handleNativeFailure(token: UUID, error: Error? = nil) {
         guard generation == token, let request = currentRequest else { return }
+        if !ready, onInitialFailure?() == true { return }
         if mpvNetworkRelay != nil, let url = URL(string: request.episode.url) {
             mpvConnectionMemory.forget(url, headers: request.headers)
         }
@@ -787,6 +801,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         }
     }
     private func finishFailure(_ failure: PlaybackFailure) {
+        if !ready, onInitialFailure?() == true { return }
         if let next = livePlan?.next() {
             clearAttempt(); let token = generation
             Task { [weak self] in
@@ -853,6 +868,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         cancelLiveBackup()
         playbackAuthorization = nil
         playbackLoginMessage = nil
+        playbackRequiresLogin = false
         cancelAirPlayPreparation()
         mpvLoadTask?.cancel(); mpvLoadTask = nil
         mpvNetworkTask?.cancel(); mpvNetworkTask = nil
@@ -897,8 +913,16 @@ enum LiveLayout: String, CaseIterable, Identifiable {
 }
 
 @MainActor final class AppStore: ObservableObject {
+    enum DriveAuthorizationState {
+        case preparing
+        case waiting(CSPDriveProvider, CSPPlaybackAuthorization, reconnecting: Bool)
+        case failed(CSPPlaybackAuthorization?, String)
+    }
+    @Published private(set) var driveAuthorization: DriveAuthorizationState?
     @Published var section: Section = .discover
-    @Published private(set) var sourceLibrary = SourceLibrary()
+    @Published private(set) var sourceLibrary = SourceLibrary() {
+        didSet { invalidateChangedVODSources(previous: oldValue.vodSources) }
+    }
     @Published var siteID = ""
     @Published var category = ""
     @Published var categories: [TVBoxCore.Category] = []
@@ -928,15 +952,65 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     @Published var playbackPreference: PlaybackPreference {
         didSet { defaults.set(playbackPreference.rawValue, forKey: "playback.preference.v1") }
     }
-    let player = PlayerController()
+    private var storedPlayer: PlayerController?
+    var player: PlayerController {
+        if let storedPlayer { return storedPlayer }
+        let controller = PlayerController()
+        controller.onProgress = { [weak self] position in
+            self?.saveProgress(position)
+            self?.prepareNextEpisode(at: position)
+        }
+        controller.onEnd = { [weak self] in self?.nextEpisode() }
+        controller.onReady = { [weak self] in
+            guard let self, let current = self.playback else { return }
+            self.clearPreparedPlaybackAttempt()
+            if current.isLive, current.catchupProgramme == nil {
+                self.workingLiveRoutes[current.video.id] = current.episode.url
+            }
+        }
+        controller.onInitialFailure = { [weak self] in self?.retryPreparedEpisode() ?? false }
+        storedPlayer = controller
+        return controller
+    }
     let fullscreen: PlaybackFullscreenPresenter
     let service: TVService
+    let searchService: TVService
     let availability = VODAvailability()
     let aggregateSearch = AggregateSearchModel()
     var playbackSearchCache = VODPlaybackSearchCache()
+    private struct CatalogScope: Hashable {
+        let sourceID: String
+        let site: Site
+        let isolated: Bool
+    }
+    private struct CatalogRequest: Hashable {
+        let scope: CatalogScope
+        let category: String
+        let search: String
+        let page: Int
+    }
+    private struct CatalogPage {
+        let videos: [Video]
+        let pageCount: Int
+    }
+    private var catalogPages = VODRecentCache<CatalogRequest, CatalogPage>(limit: 16, lifetime: .seconds(90))
+    private var catalogCategories = VODRecentCache<CatalogScope, [TVBoxCore.Category]>(limit: 24, lifetime: .seconds(180))
+    private struct DetailKey: Hashable {
+        let site: Site
+        let videoID: String
+        let isolated: Bool
+    }
+    private var titleDetails = VODRecentCache<DetailKey, Video>(limit: 32, lifetime: .seconds(120))
+    private var detailRequests: [DetailKey: (id: UUID, task: Task<Video, Error>)] = [:]
+    private var detailHover: (key: DetailKey, task: Task<Void, Never>)?
+    private var compatibleSites: [String: [Site]] = [:]
+    private var visibleCatalogScope: CatalogScope?
     @Published private var hiddenDetails: [String: Date] = [:]
     private let webVideo = WebVideoResolver()
     let cspRuntime: CSPBundledRuntime
+    private let searchRuntime: CSPBundledRuntime
+    private let searchTransport: CSPRPCTransport?
+    private var didPrewarmSearch = false
     let liveBrowser: LiveBrowserState
     let networkProbe = NetworkProbeModel()
     let updates = AppUpdateController(enabled: !ProcessInfo.processInfo.arguments.contains("--ui-test"))
@@ -944,8 +1018,16 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     private var liveTask: Task<Void, Never>?
     private var resolutionTask: Task<Void, Never>?
     private var resolutionID = UUID()
+    private var resolutionPosition: Double = 0
+    private let prefetchClock = ContinuousClock()
+    private var nextEpisodeTask: Task<Void, Never>?
+    private var prefetchAttempt: UUID?
+    private var preparedEpisode: PreparedEpisode?
+    private var playingPreparedEpisode: (session: UUID, deadline: Task<Void, Never>)?
+    private var driveAuthorizationTask: Task<Void, Never>?
     private var requestID = UUID()
     private var liveRequestID = UUID()
+    private var loadedLiveSourceID: String?
     private var lastSave = Date.distantPast
     private let defaults: UserDefaults
     private let preferenceWriter: PreferenceWriter
@@ -963,7 +1045,35 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     var isDemo: Bool { sourceLibrary.activeVOD == nil }
     var hasSources: Bool { !vodSources.isEmpty || !liveSources.isEmpty }
     var site: Site? { sourceLibrary.activeVOD?.runtimeSite(siteID) }
-    var supportedSites: [Site] { configuration?.sites.filter { service.supports($0) } ?? [] }
+    private var browsingService: TVService { playback?.site?.requiresCSP == true ? searchService : service }
+    private func invalidateChangedVODSources(previous: [SavedVODSource]) {
+        let current = sourceLibrary.vodSources
+        guard previous != current else { return }
+        let before = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
+        let after = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
+        let changed = Set(Set(before.keys).union(after.keys).filter { id in
+            let old = before[id], new = after[id]
+            return old?.configuration != new?.configuration || old?.componentOverrides != new?.componentOverrides ||
+                old?.origin != new?.origin || old?.name != new?.name
+        })
+        guard !changed.isEmpty else { return }
+        catalogPages.remove { changed.contains($0.scope.sourceID) }
+        catalogCategories.remove { changed.contains($0.sourceID) }
+        func affected(_ key: DetailKey) -> Bool { changed.contains { key.site.key.hasPrefix($0 + "::") } }
+        titleDetails.remove(where: affected)
+        for key in detailRequests.keys.filter(affected) { detailRequests.removeValue(forKey: key)?.task.cancel() }
+        if let detailHover, affected(detailHover.key) { cancelDetailHover() }
+        for id in changed { compatibleSites.removeValue(forKey: id) }
+        aggregateSearch.clearCachedResults()
+        playbackSearchCache = VODPlaybackSearchCache()
+    }
+    var supportedSites: [Site] {
+        guard let source = selectedVODSource else { return [] }
+        if let cached = compatibleSites[source.id] { return cached }
+        let sites = source.configuration.sites.filter(service.supports)
+        compatibleSites[source.id] = sites
+        return sites
+    }
     var searchSources: [VODSearchSource] {
         vodSources.flatMap { source in
             source.configuration.sites.compactMap { site in
@@ -972,26 +1082,97 @@ enum LiveLayout: String, CaseIterable, Identifiable {
             }
         }
     }
+
+    func prewarmSearchAfterLaunch() async {
+        guard !didPrewarmSearch, let searchTransport else { return }
+        // Give the first window update priority over starting the background VM.
+        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+        guard !Task.isCancelled, !didPrewarmSearch,
+              vodSources.contains(where: { source in
+                  source.configuration.sites.contains { $0.searchable && $0.requiresCSP }
+              }) else { return }
+        didPrewarmSearch = true
+        await searchTransport.prepareForSearch()
+    }
+
+    private var searchHistory = VODSearchHistory()
+    func prioritizedSearchSources(preferring site: Site?) -> [VODSearchSource] {
+        VODSearchSource.prioritized(searchHistory.ranked(searchSources), preferred: site)
+    }
+    func recordSearch(_ source: VODSearchSource, elapsed: TimeInterval, resultCount: Int?) {
+        searchHistory.record(source, elapsed: elapsed, resultCount: resultCount)
+    }
     var filtersLoadedVideos: Bool { site?.searchable == false }
     var displayedVideos: [Video] {
         let currentSite = site
         let filter = currentSite?.searchable == false ? submittedQuery : ""
+        guard !filter.isEmpty || (!hiddenDetails.isEmpty && currentSite != nil) else { return videos }
+        let hiddenPrefix = currentSite.map { $0.key + "|" }
+        let now = Date()
         return videos.filter { video in
-            (filter.isEmpty || video.title.localizedCaseInsensitiveContains(filter)) && isVisible(video, site: currentSite)
+            guard filter.isEmpty || video.title.localizedCaseInsensitiveContains(filter) else { return false }
+            guard let hiddenPrefix, let expires = hiddenDetails[hiddenPrefix + video.id] else { return true }
+            return expires <= now
         }
     }
     func isVisible(_ video: Video, site: Site?) -> Bool {
         guard let site else { return true }
         return (hiddenDetails[LibraryEntry(video: video, site: site).id] ?? .distantPast) <= Date()
     }
-    func checkedDetail(_ video: Video, site: Site?) async throws -> Video? {
-        let detail: Video
-        if let site, video.lines.isEmpty { detail = try await service.detail(video: video, site: site) }
-        else { detail = video }
-        let checked = await availability.filter([detail], site: site, probeLimit: 8).first
+    var unavailableSearchKeys: Set<String> {
+        let now = Date()
+        return Set(hiddenDetails.compactMap { $0.value > now ? $0.key : nil })
+    }
+    func loadDetail(_ video: Video, site: Site?) async throws -> Video {
+        guard let site, video.lines.isEmpty else { return video }
+        let key = detailKey(video, site: site)
+        if let cached = titleDetails.value(for: key) { return cached }
+        if let pending = detailRequests[key] { return try await pending.task.value }
+        let lookup = browsingService
+        let id = UUID()
+        let task = Task { try await lookup.detail(video: video, site: site) }
+        detailRequests[key] = (id, task)
+        defer { if detailRequests[key]?.id == id { detailRequests.removeValue(forKey: key) } }
+        let loaded = try await task.value
+        guard detailRequests[key]?.id == id else { throw CancellationError() }
+        if !loaded.lines.isEmpty { titleDetails.store(loaded, for: key) }
+        return loaded
+    }
+    private func detailKey(_ video: Video, site: Site) -> DetailKey {
+        DetailKey(site: site, videoID: video.id, isolated: site.requiresCSP && playback?.site?.requiresCSP == true)
+    }
+    func hoverDetail(_ hovering: Bool, video: Video, site: Site?) {
+        guard let site else { return }
+        let key = detailKey(video, site: site)
+        if !hovering {
+            if detailHover?.key == key { cancelDetailHover() }
+            return
+        }
+        cancelDetailHover()
+        guard video.lines.isEmpty, service.supports(site), detail == nil, playback == nil,
+              canPrefetchDetail(site), titleDetails.value(for: key) == nil else { return }
+        detailHover = (key, Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard let self, !Task.isCancelled, detail == nil, playback == nil, detailRequests.isEmpty,
+                  canPrefetchDetail(site) else { return }
+            _ = try? await loadDetail(video, site: site)
+        })
+    }
+    private func canPrefetchDetail(_ candidate: Site) -> Bool {
+        // Previews should never switch the foreground runtime to another crawler component.
+        !candidate.requiresCSP || (!loading && candidate.csp?.component == site?.csp?.component)
+    }
+    private func cancelDetailHover() {
+        detailHover?.task.cancel()
+        detailHover = nil
+    }
+    func checkDetail(_ video: Video, site: Site?, probeLimit: Int) async throws -> Video {
+        let checked = await availability.filter([video], site: site, probeLimit: probeLimit).first
         try Task.checkCancellation()
         if let site { setUnavailable(checked?.lines.isEmpty != false, video: video, site: site) }
-        return checked.flatMap { $0.lines.isEmpty ? nil : $0 }
+        var detail = checked ?? video
+        if checked == nil { detail.lines = [] }
+        return detail
     }
     private func setUnavailable(_ unavailable: Bool, video: Video, site: Site) {
         let key = LibraryEntry(video: video, site: site).id
@@ -1008,7 +1189,12 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     func searchAll(_ text: String) {
         section = .search
         aggregateSearch.query = text
-        aggregateSearch.submit(service: service, sources: searchSources, availability: availability)
+        let preferred = playback?.site ?? site
+        let candidates = prioritizedSearchSources(preferring: preferred)
+        let unique = VODSearchSource.playbackAlternatives(in: candidates, excluding: nil)
+        aggregateSearch.submit(service: searchService, sources: unique, availability: availability) { [weak self] source, elapsed, count in
+            self?.recordSearch(source, elapsed: elapsed, resultCount: count)
+        }
     }
     func switchPlaybackSource(to hit: VODSearchHit, current: Playback) async throws {
         guard playback?.sessionID == current.sessionID else { throw CancellationError() }
@@ -1016,16 +1202,18 @@ enum LiveLayout: String, CaseIterable, Identifiable {
               VODMatch.sameTitle(current.video, hit.video) else {
             throw TVError.message("片源已更改，请重新搜索。")
         }
-        let detail = try await checkedDetail(hit.video, site: source.site)
+        let recent = hit.hasRecentPlaybackCheck(for: source.site) && !hit.video.lines.isEmpty
+        var detail = hit.video
+        if !recent { detail = try await browsingService.detail(video: hit.video, site: source.site, timeout: 5) }
         try Task.checkCancellation()
         guard playback?.sessionID == current.sessionID else { throw CancellationError() }
-        guard let detail, VODMatch.sameTitle(current.video, detail),
+        guard VODMatch.sameTitle(current.video, detail),
               let (line, index) = VODMatch.matchingEpisode(current.episode, in: detail, singleEpisode: current.line.episodes.count == 1) else {
             throw VODSwitchFailure.noEpisode
         }
         var candidate = detail
         candidate.lines = [PlayLine(name: line.name, episodes: [line.episodes[index]])]
-        let verified = await availability.filter([candidate], site: source.site, probeLimit: 1)
+        let verified = await availability.filter([candidate], site: source.site, probeLimit: recent ? 0 : 1)
         try Task.checkCancellation()
         guard playback?.sessionID == current.sessionID else { throw CancellationError() }
         guard !verified.isEmpty else { throw VODSwitchFailure.noEpisode }
@@ -1045,6 +1233,11 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         let runtime = CSPBundledRuntime(assets: assets, storage: storage)
         cspRuntime = runtime
         service = TVService(csp: runtime.available ? CSPRPCTransport(runtime: runtime) : nil)
+        let worker = CSPBundledRuntime(assets: assets, storage: storage.appendingPathExtension("search"), preferWorkerRestart: true)
+        searchRuntime = worker
+        let transport = worker.available ? CSPRPCTransport(runtime: worker, transientSessions: true) : nil
+        searchTransport = transport
+        searchService = TVService(csp: transport)
         // The normal application domain is selected by .standard. Passing the
         // bundle identifier as a suite name can return nil in a packaged app.
         if ProcessInfo.processInfo.arguments.contains("--ui-test") {
@@ -1060,30 +1253,27 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         liveBrowser = LiveBrowserState(defaults: defaults)
         preferenceWriter = PreferenceWriter(defaults: defaults)
         var needsLibrarySave = false
+        let legacy = read(Configuration.self, key: "configuration")
+        var library: SourceLibrary
         if let saved = read(SourceLibrary.self, key: "sourceLibrary.v1") {
-            sourceLibrary = saved; sourceLibrary.normalizeSelections()
-            needsLibrarySave = sourceLibrary.compactPayloads()
+            library = saved; library.normalizeSelections()
+            needsLibrarySave = library.compactPayloads()
         } else {
-            sourceLibrary = SourceLibrary.migrating(read(Configuration.self, key: "configuration"), siteID: defaults.string(forKey: "siteID") ?? "")
+            library = SourceLibrary.migrating(legacy, siteID: defaults.string(forKey: "siteID") ?? "")
             needsLibrarySave = true
         }
-        if let selection = read(SourceSelection.self, key: "sourceSelection.v1") { sourceLibrary.restoreSelection(selection) }
+        if let selection = read(SourceSelection.self, key: "sourceSelection.v1") { library.restoreSelection(selection) }
+        sourceLibrary = library
         favorites = read([LibraryEntry].self, key: "favorites") ?? []
         history = read([LibraryEntry].self, key: "history") ?? []
-        if let legacy = read(Configuration.self, key: "configuration") {
+        if let legacy {
             favorites = sourceLibrary.scopeLegacyEntries(favorites, legacyLocation: legacy.location)
             history = sourceLibrary.scopeLegacyEntries(history, legacyLocation: legacy.location)
             save(favorites, key: "favorites"); save(history, key: "history")
         }
         siteID = sourceLibrary.activeVOD?.selectedSiteID ?? ""
-        player.onProgress = { [weak self] in self?.saveProgress($0) }
-        player.onEnd = { [weak self] in self?.nextEpisode() }
-        player.onReady = { [weak self] in
-            guard let self, let current = self.playback, current.isLive, current.catchupProgramme == nil else { return }
-            self.workingLiveRoutes[current.video.id] = current.episode.url
-        }
         if needsLibrarySave { persistLibrary() }
-        refresh(); refreshLive()
+        refresh()
     }
     private func read<T: Decodable>(_ type: T.Type, key: String) -> T? {
         guard let data = defaults.data(forKey: key) else { return nil }; return try? JSONDecoder().decode(type, from: data)
@@ -1103,44 +1293,76 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     func refresh(append: Bool = false) {
         catalogTask?.cancel(); requestID = UUID(); let token = requestID
         catalogError = nil; catalogNeedsRepositorySelection = false
-        if !append { page = 1; videos = []; categories = [] }
+        if !append { page = 1; pageCount = 1; videos = []; categories = []; visibleCatalogScope = nil }
         if isDemo {
             videos = Demo.videos.filter { submittedQuery.isEmpty || $0.title.localizedCaseInsensitiveContains(submittedQuery) }; loading = false; pageCount = 1; return
         }
-        guard let source = selectedVODSource, site != nil else { loading = false; return }
+        guard let source = selectedVODSource, let requestedSite = site else { loading = false; return }
         loading = true
         let selectedCategory = category; let search = filtersLoadedVideos ? "" : submittedQuery; let targetPage = append ? page + 1 : 1
         let selectedSiteID = siteID
         let previousPages = videos
         let previousIDs = Set(previousPages.map(\.id))
+        let lookup = browsingService
+        let isolated = requestedSite.requiresCSP && playback?.site?.requiresCSP == true
+        let scope = CatalogScope(sourceID: source.id, site: requestedSite, isolated: isolated)
+        let key = CatalogRequest(scope: scope, category: selectedCategory, search: search, page: targetPage)
+        let cached = catalogPages.value(for: key)
+        let knownCategories = catalogCategories.value(for: scope) ?? (append && visibleCatalogScope == scope && !categories.isEmpty ? categories : nil)
+        if let knownCategories { categories = knownCategories; visibleCatalogScope = scope }
+        func makePage(_ entries: [Video]) -> [Video] {
+            guard append else { return entries }
+            var ids = previousIDs
+            return previousPages + entries.filter { ids.insert($0.id).inserted }
+        }
         catalogTask = Task {
+            if let cached {
+                let preview = await lookup.catalogPreview(cached.videos, site: requestedSite, availability: availability)
+                guard !Task.isCancelled, requestID == token else { return }
+                videos = makePage(preview)
+                page = targetPage; pageCount = cached.pageCount
+            }
             do {
-                let loaded = try await service.catalogRefreshingCSP(source: source, siteID: selectedSiteID, category: selectedCategory, search: search, page: targetPage)
+                let loaded = try await lookup.catalogRefreshingCSP(source: source, siteID: selectedSiteID, category: selectedCategory,
+                                                                   search: search, page: targetPage, knownCategories: knownCategories)
                 let result = loaded.catalog
                 let resultSite = (loaded.refreshed ?? source).runtimeSite(selectedSiteID)
                 guard !Task.isCancelled, requestID == token else { return }
+                guard sourceLibrary.vodSources.first(where: { $0.id == source.id })?.runtimeSite(selectedSiteID) == requestedSite else {
+                    loading = false; return
+                }
                 if let refreshed = loaded.refreshed {
-                    guard sourceLibrary.vodSources.first(where: { $0.id == source.id }) == source else { loading = false; return }
+                    guard sourceLibrary.vodSources.first(where: { $0.id == source.id }) == source else {
+                        loading = false; return
+                    }
                     try sourceLibrary.replaceVOD(source.id, configuration: refreshed.configuration, name: source.name)
                     persistLibrary()
                 }
                 categories = loaded.categories ?? result.categories
                 page = targetPage; pageCount = result.pageCount
-                func makePage(_ entries: [Video]) -> [Video] {
-                    guard append else { return entries }
-                    var ids = previousIDs
-                    return previousPages + entries.filter { ids.insert($0.id).inserted }
+                let fetchedKey = resultSite.map { site -> CatalogRequest in
+                    let fetchedScope = CatalogScope(sourceID: source.id, site: site, isolated: isolated)
+                    visibleCatalogScope = fetchedScope
+                    if (loaded.refreshed != nil || knownCategories == nil || !result.categories.isEmpty),
+                       loaded.categories != nil || !result.categories.isEmpty {
+                        catalogCategories.store(categories, for: fetchedScope)
+                    }
+                    return CatalogRequest(scope: fetchedScope, category: selectedCategory, search: search, page: targetPage)
                 }
                 if let resultSite, resultSite.supported {
                     let preview = await service.catalogPreview(result.videos, site: resultSite, availability: availability)
                     guard !Task.isCancelled, requestID == token else { return }
                     let previewPage = makePage(preview)
                     if videos != previewPage { videos = previewPage }
+                    if let fetchedKey { catalogPages.store(CatalogPage(videos: preview, pageCount: result.pageCount), for: fetchedKey) }
                 }
                 let checked = await service.checkedCatalogVideos(result.videos, site: resultSite, availability: availability)
                 guard !Task.isCancelled, requestID == token else { return }
                 let validatedPage = makePage(checked)
                 if videos != validatedPage { videos = validatedPage }
+                if let fetchedKey {
+                    catalogPages.store(CatalogPage(videos: checked, pageCount: result.pageCount), for: fetchedKey)
+                }
                 loading = false
             } catch {
                 guard !Task.isCancelled, requestID == token else { return }
@@ -1314,9 +1536,15 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     }
     private func publishChannels(_ index: ChannelIndex) { channelIndex = index; channelRevision &+= 1 }
     func setLiveNavigation(_ channels: [Channel]) { liveNavigation = channels; liveNavigationSource = sourceLibrary.selectedLiveID }
+    func loadLiveIfNeeded() {
+        guard loadedLiveSourceID != selectedLiveSource?.id else { return }
+        refreshLive(force: false)
+    }
+    var liveContentLoading: Bool { liveLoading || loadedLiveSourceID != selectedLiveSource?.id }
     func refreshLive(force: Bool = true) {
         liveTask?.cancel(); liveRequestID = UUID(); let token = liveRequestID
         liveError = nil
+        loadedLiveSourceID = selectedLiveSource?.id
         guard let source = selectedLiveSource else { publishChannels(ChannelIndex(channels: [])); liveLoading = false; return }
         if !force, let cached = channelCache[source.id], Date().timeIntervalSince(cached.date) < 300 {
             cacheOrder.removeAll { $0 == source.id }; cacheOrder.append(source.id)
@@ -1353,7 +1581,13 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         }
         return site
     }
-    func show(_ video: Video, site: Site?, resume: LibraryEntry? = nil) { detail = DetailSelection(video: video, site: refreshedSite(site), resume: resume) }
+    func show(_ video: Video, site: Site?, resume: LibraryEntry? = nil) {
+        cancelDetailHover()
+        let current = refreshedSite(site)
+        let cached = current.flatMap { titleDetails.value(for: detailKey(video, site: $0)) }
+        detail = DetailSelection(video: cached ?? video, site: current, resume: resume)
+        if current?.requiresCSP == true { Task { await cspRuntime.prepare() } }
+    }
     func isFavorite(_ video: Video, site: Site?) -> Bool { favorites.contains { $0.id == LibraryEntry(video: video, site: site).id } }
     func toggleFavorite(_ video: Video, site: Site?) {
         let item = LibraryEntry(video: video, site: site)
@@ -1363,14 +1597,86 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     func clearHistory() { history = []; save(history, key: "history") }
     func play(video: Video, site: Site?, line: PlayLine, index: Int, position: Double = 0, headers: [String: String]? = nil, live: Bool = false) {
         guard line.episodes.indices.contains(index) else { return }
+        let requestHeaders = headers ?? site?.headers ?? [:]
+        let prepared = preparedEpisode.flatMap { prepared -> PreparedEpisode? in
+            guard let current = playback, !live, prepared.session == current.sessionID, prepared.index == index,
+                  prepared.expires > prefetchClock.now, current.site == site, refreshedSite(site) == site,
+                  current.video.id == video.id, current.line == line, requestHeaders == (site?.headers ?? [:]) else { return nil }
+            return prepared
+        }
+        cancelNextEpisodePreparation()
         saveCurrentPosition(); playback?.cspLease?.stop()
-        playback = Playback(video: video, site: site, line: line, index: index, headers: headers ?? site?.headers ?? [:], isLive: live)
+        if site?.requiresCSP == true { catalogTask?.cancel(); requestID = UUID(); loading = false }
+        playback = Playback(video: video, site: site, line: line, index: index, headers: requestHeaders, isLive: live)
         detail = nil
-        startPlayback(position: position)
+        if let prepared, let session = playback?.sessionID {
+            cancelDriveAuthorization()
+            resolutionTask?.cancel(); resolutionID = UUID(); resolutionPosition = position
+            playback?.resolvedEpisode = Episode(name: line.episodes[index].name, url: prepared.url.absoluteString)
+            playback?.resolvedHeaders = prepared.headers
+            playback?.webPageURL = prepared.webPage
+            clearPreparedPlaybackAttempt()
+            playingPreparedEpisode = (session, Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                guard let self, !Task.isCancelled, !player.ready, playback?.sessionID == session else { return }
+                _ = retryPreparedEpisode()
+            })
+            startInternalPlayback(position: position)
+        } else { startPlayback(position: position) }
         if !live {
             var item = LibraryEntry(video: video, site: site, episode: line.episodes[index], position: position)
             item.updated = Date(); history.removeAll { $0.id == item.id }; history.insert(item, at: 0); history = Array(history.prefix(100)); save(history, key: "history")
         }
+    }
+
+    private func prepareNextEpisode(at position: Double) {
+        guard let current = playback, !current.isLive, prefetchAttempt != current.sessionID,
+              player.ready, player.playing, position.isFinite,
+              (0...45).contains(player.duration - position), player.duration > 0 else { return }
+        let index = current.index + 1
+        guard current.line.episodes.indices.contains(index) else { return }
+        let episode = current.line.episodes[index]
+        let headers = current.site?.headers ?? [:]
+        let crawler = current.site?.requiresCSP == true
+        let page = URL(string: episode.url).flatMap { WebVideoResolver.shouldInspect($0) ? $0 : nil }
+        guard crawler || (page != nil && Self.canInspectPlaybackPage(headers)) else { return }
+        prefetchAttempt = current.sessionID
+        nextEpisodeTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            do {
+                let media: URL, mediaHeaders: [String: String], webPage: URL?
+                if crawler, let site = current.site {
+                    guard let result = try await searchService.prefetchPlayback(site: site, line: current.line, episode: episode) else { return }
+                    (media, mediaHeaders, webPage) = (result.url, result.headers, nil)
+                } else if let page, case let .media(url, fields) = try await webVideo.resolve(page, headers: headers) {
+                    (media, mediaHeaders, webPage) = (url, fields, page)
+                } else { return }
+                guard !Task.isCancelled, playback?.sessionID == current.sessionID else { return }
+                preparedEpisode = PreparedEpisode(session: current.sessionID, index: index, url: media, headers: mediaHeaders,
+                                                  webPage: webPage, expires: prefetchClock.now + .seconds(60))
+            } catch {
+                // Surface authorization and playback errors only on an explicit playback request.
+            }
+        }
+    }
+
+    private func cancelNextEpisodePreparation() {
+        nextEpisodeTask?.cancel(); nextEpisodeTask = nil; preparedEpisode = nil
+    }
+
+    private func retryPreparedEpisode() -> Bool {
+        guard let current = playback, playingPreparedEpisode?.session == current.sessionID else { return false }
+        startPlayback(position: resolutionPosition, forceResolve: true)
+        return true
+    }
+
+    private func clearPreparedPlaybackAttempt() {
+        playingPreparedEpisode?.deadline.cancel()
+        playingPreparedEpisode = nil
+    }
+
+    private static func canInspectPlaybackPage(_ headers: [String: String]) -> Bool {
+        headers.keys.allSatisfy { ["user-agent", "referer", "referrer"].contains($0.lowercased()) }
     }
     func playChannel(_ channel: Channel, index: Int? = nil) {
         liveBrowser.lastChannelID = channel.id
@@ -1394,16 +1700,20 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         player.preferMPV = playbackPreference == .preferIINA
         if current.isLive && current.catchupProgramme == nil {
             player.playLive(current.line.episodes, index: current.index, headers: current.headers) { [weak self] route in self?.playback?.index = route }
-        } else { player.play(current.resolvedEpisode ?? current.episode, headers: current.webMediaHeaders ?? current.headers, position: position) }
+        } else { player.play(current.resolvedEpisode ?? current.episode, headers: current.resolvedHeaders ?? current.headers, position: position) }
     }
     private func startPlayback(position: Double, forceResolve: Bool = false) {
+        clearPreparedPlaybackAttempt()
+        cancelNextEpisodePreparation()
+        cancelDriveAuthorization()
         resolutionTask?.cancel(); resolutionID = UUID(); let token = resolutionID
         guard let current = playback else { return }
+        resolutionPosition = position
         if !current.isLive, current.site?.requiresCSP != true, forceResolve || current.resolvedEpisode == nil,
            let url = URL(string: current.episode.url), WebVideoResolver.shouldInspect(url),
-           current.headers.keys.allSatisfy({ ["user-agent", "referer", "referrer"].contains($0.lowercased()) }) {
+           Self.canInspectPlaybackPage(current.headers) {
             playback?.resolvedEpisode = nil
-            playback?.webMediaHeaders = nil
+            playback?.resolvedHeaders = nil
             playback?.webPageURL = nil
             player.preparePlaybackResolution("正在检查网页中的视频地址…")
             resolutionTask = Task {
@@ -1412,7 +1722,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
                     guard !Task.isCancelled, resolutionID == token, playback != nil else { return }
                     if case let .media(media, headers) = result {
                         playback?.resolvedEpisode = Episode(name: current.episode.name, url: media.absoluteString)
-                        playback?.webMediaHeaders = headers
+                        playback?.resolvedHeaders = headers
                         playback?.webPageURL = url
                     }
                     startInternalPlayback(position: position)
@@ -1433,6 +1743,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
             startInternalPlayback(position: position); return
         }
         playback?.resolvedEpisode = nil
+        playback?.resolvedHeaders = nil
         player.preparePlaybackResolution("正在解析播放地址…")
         playback?.cspLease?.stop(); playback?.cspLease = nil
         resolutionTask = Task {
@@ -1454,6 +1765,64 @@ enum LiveLayout: String, CaseIterable, Identifiable {
                 }
             }
         }
+    }
+    private var driveAuthorizationCandidate: (provider: CSPDriveProvider, configuration: Site)? {
+        guard player.playbackRequiresLogin, let current = playback, let site = current.site, let definition = site.csp,
+              let provider = CSPDriveProvider.identify(line: current.line.name, message: player.playbackLoginMessage, site: site.name) else { return nil }
+        let source = vodSources.first { site.key.hasPrefix($0.id + "::") }
+        let subscriptions = source.map { preferred in [preferred] + vodSources.filter { $0.id != preferred.id } } ?? vodSources
+        for subscription in subscriptions {
+            for entry in subscription.configuration.sites where entry.api.hasPrefix("csp_PanConfig") {
+                guard let candidate = subscription.runtimeSite(entry.key), let component = candidate.csp?.component else { continue }
+                if component == definition.component || (component.digest != nil && component.digest == definition.component.digest &&
+                    component.algorithm == definition.component.algorithm) { return (provider, candidate) }
+            }
+        }
+        return nil
+    }
+
+    var driveLoginProvider: CSPDriveProvider? { driveAuthorizationCandidate?.provider }
+
+    func authorizeDrive() {
+        guard driveAuthorizationTask == nil, let (provider, configuration) = driveAuthorizationCandidate, let site = playback?.site else { return }
+        let playbackID = resolutionID
+        let position = resolutionPosition
+        driveAuthorization = .preparing
+        driveAuthorizationTask = Task { [weak self] in
+            guard let self else { return }
+            var challenge: CSPDriveAuthorization?
+            do {
+                let login = try await service.beginDriveAuthorization(provider: provider, playbackSite: site, configurationSite: configuration)
+                challenge = login
+                try Task.checkCancellation()
+                driveAuthorization = .waiting(provider, login.code, reconnecting: false)
+                try await login.waitForConfirmation { [weak self] reconnecting in
+                    guard let self, !Task.isCancelled, resolutionID == playbackID else { return }
+                    driveAuthorization = .waiting(provider, login.code, reconnecting: reconnecting)
+                }
+                challenge = nil
+                guard !Task.isCancelled, resolutionID == playbackID else { return }
+                driveAuthorizationTask = nil
+                startPlayback(position: position, forceResolve: true)
+            } catch {
+                if let challenge { Task.detached { await challenge.cancel() } }
+                guard !Task.isCancelled, resolutionID == playbackID else { return }
+                driveAuthorizationTask = nil
+                let failure = (error as? CSPDriveAuthorization.Error) ?? .failed
+                driveAuthorization = .failed(challenge?.code, L10n.string(failure.localizedDescription))
+            }
+        }
+    }
+
+    func refreshDriveAuthorization() {
+        cancelDriveAuthorization()
+        authorizeDrive()
+    }
+
+    func cancelDriveAuthorization() {
+        driveAuthorizationTask?.cancel()
+        driveAuthorizationTask = nil
+        driveAuthorization = nil
     }
     func useBuiltInPlayback() {
         guard playback != nil else { return }
@@ -1508,8 +1877,8 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         guard let current = playback, !current.isLive else { return }
         let position = player.position; if position.isFinite { saveProgress(position) }; save(history, key: "history")
     }
-    func stop() { resolutionTask?.cancel(); resolutionID = UUID(); fullscreen.close(); saveCurrentPosition(); player.stopPresentation(); player.stop(); playback?.cspLease?.stop(); playback = nil }
-    func shutdown() { resolutionTask?.cancel(); catalogTask?.cancel(); liveTask?.cancel(); playback?.cspLease?.stop(); cspRuntime.stop(); fullscreen.closeImmediately(); networkProbe.cancel(); saveCurrentPosition(); player.stopPresentation(); player.stop(); preferenceWriter.flush() }
+    func stop() { cancelNextEpisodePreparation(); clearPreparedPlaybackAttempt(); cancelDriveAuthorization(); resolutionTask?.cancel(); resolutionID = UUID(); fullscreen.close(); saveCurrentPosition(); player.stopPresentation(); player.stop(); playback?.cspLease?.stop(); playback = nil }
+    func shutdown() { cancelDetailHover(); detailRequests.values.forEach { $0.task.cancel() }; cancelNextEpisodePreparation(); clearPreparedPlaybackAttempt(); cancelDriveAuthorization(); resolutionTask?.cancel(); catalogTask?.cancel(); liveTask?.cancel(); aggregateSearch.cancel(); playback?.cspLease?.stop(); cspRuntime.stop(); searchRuntime.stop(); fullscreen.closeImmediately(); networkProbe.cancel(); saveCurrentPosition(); storedPlayer?.stopPresentation(); storedPlayer?.stop(); preferenceWriter.flush() }
     func copyURL() {
         guard let current = playback else { return }
         guard let url = current.resolvedEpisode?.url ?? (current.site?.requiresCSP == true ? nil : current.episode.url) else { alert = "播放地址尚未解析成功，请重试后复制。"; return }

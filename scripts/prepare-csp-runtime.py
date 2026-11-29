@@ -93,7 +93,7 @@ if not (Path(e2fs)/'sbin/mke2fs').is_file():raise SystemExit('Build dependency m
 run([sys.executable,project/'scripts/build-csp-worker.py','--tools-dir',root/'tools'])
 for architecture in dict.fromkeys(arches+[host]):run([sys.executable,scripts/'build-emulator.py',architecture])
 run([sys.executable,scripts/'make-bootstrap.py'])
-image_inputs=[project/'Helpers/CSPWorker/AndroidManifest.xml',*sorted((project/'Helpers/CSPWorker/src').rglob('*.java')),project/'.build/csp-worker/TVBoxCSPWorker.apk',scripts/'build-image.py',scripts/'finalize-image.py']
+image_inputs=[project/'Helpers/CSPWorker/AndroidManifest.xml',*sorted((project/'Helpers/CSPWorker/src').rglob('*.java')),project/'.build/csp-worker/TVBoxCSPWorker.apk',scripts/'build-image.py',scripts/'finalize-image.py',scripts/'worker-watchdog.sh']
 image_hash=hashlib.sha256(''.join(sha(path) for path in image_inputs).encode()).hexdigest()
 stamp=root/'image-inputs.sha256'
 rebuild=not stamp.exists() or stamp.read_text()!=image_hash or not (root/'android-system.raw').exists()

@@ -4,34 +4,42 @@ import SwiftUI
 import TVBoxCore
 
 struct PlaybackAuthorizationPrompt: View {
-    let authorization: CSPPlaybackAuthorization
+    let authorization: CSPPlaybackAuthorization?
     let sourceName: String
-    let retry: () -> Void
+    var status: String? = nil
+    var isPreparing = false
+    var codeIsActive = true
+    var retryTitle: String? = nil
+    let retry: (() -> Void)?
     let dismiss: () -> Void
 
     var body: some View {
-        let image = Self.qrImage(for: authorization)
+        let image = authorization.flatMap(Self.qrImage(for:))
         VStack(spacing: 12) {
             Label(L10n.text("扫码授权"), systemImage: "qrcode")
                 .font(.title3.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
             Text(sourceName).foregroundStyle(Theme.muted).lineLimit(1)
+            if isPreparing { ProgressView().controlSize(.small) }
             if let image {
                 Image(image, scale: 1, label: Text(L10n.text("片源授权二维码")))
                     .interpolation(.none)
                     .resizable()
                     .scaledToFit()
                     .frame(width: 176, height: 176)
+                    .blur(radius: codeIsActive ? 0 : 7)
+                    .opacity(codeIsActive ? 1 : 0.35)
                     .padding(16)
                     .background(.white, in: RoundedRectangle(cornerRadius: 8))
-                Text(L10n.text("请用片源对应的手机 App 扫码，并在手机上核对授权内容。"))
-            } else {
-                Text(L10n.text("二维码无法显示，请重试获取。"))
+                    .accessibilityHidden(!codeIsActive)
             }
+            Text(verbatim: status ?? (image == nil ? L10n.text("二维码无法显示，请重试获取。") : L10n.text("请用片源对应的手机 App 扫码，并在手机上核对授权内容。")))
             HStack(spacing: 12) {
                 Button(L10n.text("取消"), action: dismiss).keyboardShortcut(.cancelAction)
-                Button(image == nil ? L10n.text("重试获取二维码") : L10n.text("已扫码，继续播放"), action: retry)
-                    .buttonStyle(.borderedProminent)
+                if let retry {
+                    Button(retryTitle ?? (image == nil ? L10n.text("重试获取二维码") : L10n.text("已扫码，继续播放")), action: retry)
+                        .buttonStyle(.borderedProminent)
+                }
             }
         }
         .font(.system(size: 12))
