@@ -38,8 +38,17 @@ public struct SavedVODSource: Codable, Equatable, Identifiable, Sendable {
         return result
     }
     public func runtimeSite(_ key: String) -> Site? {
-        guard var site = configuration.sites.first(where: { $0.key == key }) else { return nil }
-        if let override = componentOverrides?[key], override.api == site.api, let original = site.csp {
+        configuration.sites.first(where: { $0.key == key }).map(scopedSite)
+    }
+    public var runtimeSites: [Site] {
+        var seen = Set<String>()
+        return configuration.sites.compactMap { site in
+            seen.insert(site.key).inserted ? scopedSite(site) : nil
+        }
+    }
+    private func scopedSite(_ originalSite: Site) -> Site {
+        var site = originalSite
+        if let override = componentOverrides?[site.key], override.api == site.api, let original = site.csp {
             site.csp = try? CSPDefinition(component: override.component, api: site.api, extend: original.extend, configurationURL: original.configurationURL)
         }
         // Identical CMS keys and video IDs in separate configurations must not

@@ -45,6 +45,18 @@ import Testing
         #expect(restarted.activeVOD?.selectedSiteID == "s9")
         #expect(selection.count < 500)
     }
+    @Test func bulkRuntimeSitesKeepsFirstKeyAndSubscriptionScope() throws {
+        let config = combined()
+        var library = SourceLibrary()
+        try library.add(config)
+        var source = try #require(library.activeVOD)
+        source.configuration.sites.append(Site(key: "s3", name: "Duplicate", type: 1, api: "https://duplicate.example/"))
+        let sites = source.runtimeSites
+        #expect(sites.count == config.sites.count)
+        #expect(sites[3] == source.runtimeSite("s3"))
+        #expect(sites[3].id == "\(source.id)::s3")
+        #expect(sites.map(\.api) == config.sites.map(\.api))
+    }
     @Test func invalidSelectionDoesNotEraseValidSource() throws {
         var library = SourceLibrary(); try library.add(combined()); let before = library.selectedLiveID
         library.restoreSelection(SourceSelection(vodID: "missing", liveID: "missing", siteIDs: [library.vodSources[0].id: "missing"]))
@@ -71,5 +83,15 @@ import Testing
         for value in 0..<30 { writer.save(value, key: "selected") }
         writer.flush()
         #expect(try JSONDecoder().decode(Int.self, from: defaults.data(forKey: "selected")!) == 29)
+    }
+    @Test func asynchronousPreferenceReadSeesTheLastEnqueuedWrite() async {
+        let name = "tvbox-test-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: name)!
+        defer { defaults.removePersistentDomain(forName: name) }
+        let writer = PreferenceWriter(defaults: defaults)
+        writer.save(["old"], key: "catalog")
+        writer.save(["latest"], key: "catalog")
+        #expect(await writer.load([String].self, key: "catalog") == ["latest"])
+        #expect(await writer.load(Int.self, key: "catalog") == nil)
     }
 }

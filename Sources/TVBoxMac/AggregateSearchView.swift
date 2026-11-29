@@ -157,6 +157,7 @@ struct AggregateSearchView: View {
                 }
             }.padding(32)
         }
+        .task(priority: .utility) { await store.prewarmSearchRuntime(waitingForCatalog: false) }
         .onChange(of: snapshot.submitted) { _ in sourceID = ""; chosen = [:] }
         .onChange(of: choices.map(\.id)) { ids in
             if !sourceID.isEmpty && !ids.contains(sourceID) { sourceID = "" }
@@ -208,7 +209,7 @@ struct AggregateSearchView: View {
     }
 
     private func open(_ hit: VODSearchHit) {
-        guard let source = store.searchSources.first(where: { $0.id == hit.source.id }) else {
+        guard let source = store.searchSource(id: hit.source.id) else {
             store.alert = L10n.text("片源已更改，请重新搜索。")
             return
         }

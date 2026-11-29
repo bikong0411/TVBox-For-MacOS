@@ -98,9 +98,9 @@ public struct NetworkProber: Sendable {
     public init(configuration: @escaping @Sendable () -> URLSessionConfiguration = { .ephemeral }) { self.configuration = configuration }
     /// Use the same GET a player would make, but finish at response headers.
     /// A successful status alone is not proof that a video can be decoded.
-    func mediaStatus(url: URL, headers: [String: String]) async -> Int? {
+    public func mediaStatus(url: URL, headers: [String: String], timeout: TimeInterval = 2.5) async -> Int? {
         let target = ProbeTarget(id: "", name: "", kind: .vod, url: url.absoluteString, headers: headers)
-        return await request(url, target: target, method: "GET", timeout: 2.5).status
+        return await request(url, target: target, method: "GET", timeout: timeout).status
     }
     public func probe(_ target: ProbeTarget, timeout: TimeInterval) async -> ProbeResult {
         let start = DispatchTime.now().uptimeNanoseconds

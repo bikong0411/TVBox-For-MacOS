@@ -285,20 +285,27 @@ private enum VODSearchEvent: Sendable {
 }
 
 public extension TVService {
-    /// Look for alternatives in batches of ten, publishing results as each
-    /// interface finishes. A batch with a match ends the search.
-    func searchPlaybackSources(_ sources: [VODSearchSource], for playback: VODPlaybackSearch,
-                               availability: VODAvailability, hasResults: @MainActor () -> Bool,
-                               onCatalog: (@MainActor (VODSearchSource, TimeInterval, Int?) -> Void)? = nil,
-                               onSource: @MainActor (VODSearchSource, [VODSearchHit]) -> Void) async {
-        let batchSize = 10
-        for start in stride(from: 0, to: sources.count, by: batchSize) {
-            guard !Task.isCancelled else { return }
-            let batch = sources[start..<min(start + batchSize, sources.count)]
-            await searchAcrossSources(Array(batch), query: playback.video.title, availability: availability, matching: playback, onCatalog: onCatalog) { source, hits, _ in
+    /// Look for alternatives in batches of ten. A match stops adding sources
+    /// to the current batch while calls already in progress can finish.
+    @MainActor func searchPlaybackSources(_ sources: [VODSearchSource], for playback: VODPlaybackSearch,
+                                          availability: VODAvailability, hasResults: @escaping @MainActor () -> Bool,
+                                          onCatalog: (@MainActor (VODSearchSource, TimeInterval, Int?) -> Void)? = nil,
+                                          onSource: @MainActor (VODSearchSource, [VODSearchHit]) -> Void) async {
+        var remaining = sources.filter { $0.site.searchable && supports($0.site) }[...]
+        while !remaining.isEmpty && !Task.isCancelled {
+            let batch = remaining.prefix(10)
+            remaining.removeFirst(batch.count)
+            var checked = Set<VODSearchSource.ID>()
+            await runSearchAcrossSources(Array(batch), query: playback.video.title, availability: availability,
+                                         matching: playback, pauseAfterMatch: hasResults, onCatalog: onCatalog, onPreview: nil) { source, hits, _ in
+                checked.insert(source.id)
                 onSource(source, hits)
             }
-            if await hasResults() { return }
+            if hasResults() || Task.isCancelled || checked.isEmpty { return }
+            // A candidate can be rejected while the already-started calls finish.
+            // In that case finish searching the current batch before continuing.
+            let unchecked = batch.filter { !checked.contains($0.id) }
+            if !unchecked.isEmpty { remaining = (unchecked + remaining)[...] }
         }
     }
 
@@ -308,8 +315,17 @@ public extension TVService {
                               onCatalog: (@MainActor (VODSearchSource, TimeInterval, Int?) -> Void)? = nil,
                               onPreview: (@MainActor (VODSearchSource, [VODSearchHit]) -> Void)? = nil,
                               onSource: @MainActor (VODSearchSource, [VODSearchHit], Bool) -> Void) async {
+        await runSearchAcrossSources(sources, query: query, availability: availability, matching: playback,
+                                     pauseAfterMatch: nil, onCatalog: onCatalog, onPreview: onPreview, onSource: onSource)
+    }
+
+    private func runSearchAcrossSources(_ sources: [VODSearchSource], query: String, availability: VODAvailability,
+                                        matching playback: VODPlaybackSearch?, pauseAfterMatch: (@MainActor () -> Bool)?,
+                                        onCatalog: (@MainActor (VODSearchSource, TimeInterval, Int?) -> Void)?,
+                                        onPreview: (@MainActor (VODSearchSource, [VODSearchHit]) -> Void)?,
+                                        onSource: @MainActor (VODSearchSource, [VODSearchHit], Bool) -> Void) async {
         let candidates = sources.filter { $0.site.searchable && supports($0.site) }
-        let maxConcurrentSources = 8
+        let maxConcurrentSources = pauseAfterMatch == nil ? 8 : 4
         let crawlers = VODSearchSource.groupingCrawlers(in: candidates)
         await withTaskGroup(of: VODSearchEvent.self) { group in
             var direct = candidates.lazy.filter { !$0.site.requiresCSP }.makeIterator()
@@ -362,6 +378,7 @@ public extension TVService {
                 enqueue(source)
             }
             if let source = crawler.next() { enqueue(source) }
+            var schedulingPaused = false
             while let event = await group.next() {
                 guard !Task.isCancelled else { group.cancelAll(); break }
                 switch event {
@@ -372,10 +389,11 @@ public extension TVService {
                 case .completed(let source, let hits, let success, let verification):
                     await onSource(source, hits, success)
                     guard !Task.isCancelled else { group.cancelAll(); return }
+                    if !schedulingPaused, let pauseAfterMatch { schedulingPaused = await pauseAfterMatch() }
                     if verification {
                         verifying -= 1
                         enqueueVerification()
-                    } else if let next = source.site.requiresCSP ? crawler.next() : direct.next() { enqueue(next) }
+                    } else if !schedulingPaused, let next = source.site.requiresCSP ? crawler.next() : direct.next() { enqueue(next) }
                 }
             }
         }

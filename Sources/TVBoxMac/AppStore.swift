@@ -518,6 +518,9 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         guard let url = URL(string: episode.url), ["http", "https", "file", "rtsp", "rtmp"].contains(url.scheme?.lowercased() ?? "") else {
             finishFailure(PlaybackFailure(error: URLError(.unsupportedURL))); return
         }
+        if livePlan != nil, !url.isFileURL, url.host?.isEmpty != false {
+            finishFailure(PlaybackFailure(error: URLError(.badURL))); return
+        }
         let token = UUID(); generation = token
         connectionStartedAt = Date()
         connectingMessage = connectionText(retryingTLS ? "正在重新连接片源…" : "正在连接片源…")
@@ -668,6 +671,11 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     private func handleNativeFailure(token: UUID, error: Error? = nil) {
         guard generation == token, let request = currentRequest else { return }
         if !ready, onInitialFailure?() == true { return }
+        let failure = PlaybackFailure(error: error)
+        if livePlan != nil, failure.kind == .unavailable {
+            finishFailure(failure)
+            return
+        }
         if mpvNetworkRelay != nil, let url = URL(string: request.episode.url) {
             mpvConnectionMemory.forget(url, headers: request.headers)
         }
@@ -677,20 +685,39 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         if !tlsRetryAttempted {
             let resume = ready ? position : request.position, paused = ready ? !playing : request.resumePaused
             let failedPreferred = mpvPreferredNetworkAttempt
-            let retryWithSystemNetwork = !failedPreferred && mpvSession != nil && !request.isLive && ["http", "https"].contains(URL(string: request.episode.url)?.scheme?.lowercased() ?? "")
+            let url = URL(string: request.episode.url)
+            let isHTTP = ["http", "https"].contains(url?.scheme?.lowercased() ?? "")
+            let retryWithSystemNetwork = !failedPreferred && mpvSession != nil && !request.isLive && isHTTP
+            // VLC and mpv can report a generic open failure. Check response
+            // headers during the existing retry delay before restarting a decoder.
+            let checkRoute = !ready && livePlan?.nextIndex != nil && failure.kind == .playback && isHTTP &&
+                url?.user == nil && url?.password == nil &&
+                request.headers.keys.allSatisfy { ["user-agent", "referer", "referrer"].contains($0.lowercased()) }
             clearAttempt(); tlsRetryAttempted = true
+            let retryDeadline = ContinuousClock.now + .milliseconds(700)
             connectionStartedAt = Date()
-            connectingMessage = connectionText(failedPreferred ? "兼容连接暂不可用，正在尝试直接连接…" : "连接暂未成功，正在自动重试（1/1）…")
+            if checkRoute { connectingMessage = connectionText("正在等待片源响应…") }
+            else if failedPreferred { connectingMessage = connectionText("兼容连接暂不可用，正在尝试直接连接…") }
+            else { connectingMessage = connectionText("连接暂未成功，正在自动重试（1/1）…") }
             let retryToken = generation
             tlsRetryTask = Task { @MainActor [weak self] in
+                if checkRoute, let url {
+                    let status = await NetworkProber().mediaStatus(url: url, headers: request.headers, timeout: 0.6)
+                    guard let self, !Task.isCancelled, self.generation == retryToken else { return }
+                    if let status, [404, 410].contains(status) {
+                        self.tlsRetryTask = nil
+                        self.finishFailure(PlaybackFailure(error: error, mediaStatusCodes: [status]))
+                        return
+                    }
+                }
                 // A different network path needs no same-endpoint backoff.
                 if !retryWithSystemNetwork && !failedPreferred {
-                    do { try await Task.sleep(nanoseconds: 700_000_000) } catch { return }
+                    do { try await Task.sleep(until: retryDeadline, clock: .continuous) } catch { return }
                 }
                 guard let self, self.generation == retryToken else { return }
                 self.begin(request.episode, headers: request.headers, position: request.isLive ? 0 : resume, isLive: request.isLive, retryingTLS: true, resumePaused: paused, retryWithSystemNetwork: retryWithSystemNetwork)
             }
-        } else { finishFailure(PlaybackFailure(error: error)) }
+        } else { finishFailure(failure) }
     }
     private func loadAsset(_ url: URL, headers: [String: String], position: Double, token: UUID, fallback: Episode?, resumePaused: Bool = false) {
         player.allowsExternalPlayback = true
@@ -743,6 +770,10 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         // failure. Detached items must never schedule another retry or route.
         guard player.currentItem === item else { return }
         let failure = PlaybackFailure(error: error, mediaStatusCodes: item.errorLog()?.events.map(\.errorStatusCode) ?? [])
+        if livePlan != nil, failure.kind == .unavailable {
+            finishFailure(failure)
+            return
+        }
         if failure.kind == .tls, !tlsRetryAttempted, !usingCompatibility, let request = currentRequest {
             let position = livePlan != nil ? 0 : (ready && player.currentTime().seconds.isFinite ? max(0, player.currentTime().seconds) : request.position)
             let paused = ready && player.rate == 0
@@ -995,15 +1026,22 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     }
     private var catalogPages = VODRecentCache<CatalogRequest, CatalogPage>(limit: 16, lifetime: .seconds(90))
     private var catalogCategories = VODRecentCache<CatalogScope, [TVBoxCore.Category]>(limit: 24, lifetime: .seconds(180))
+    private var showingSavedCatalogPage = false
     private struct DetailKey: Hashable {
         let site: Site
         let videoID: String
         let isolated: Bool
     }
+    private struct DetailRequest {
+        let id: UUID
+        let task: Task<Video, Error>
+        var isPrefetch: Bool
+    }
     private var titleDetails = VODRecentCache<DetailKey, Video>(limit: 32, lifetime: .seconds(120))
-    private var detailRequests: [DetailKey: (id: UUID, task: Task<Video, Error>)] = [:]
+    private var detailRequests: [DetailKey: DetailRequest] = [:]
     private var detailHover: (key: DetailKey, task: Task<Void, Never>)?
     private var compatibleSites: [String: [Site]] = [:]
+    private var indexedSearchSources: (ordered: [VODSearchSource], byID: [String: VODSearchSource])?
     private var visibleCatalogScope: CatalogScope?
     @Published private var hiddenDetails: [String: Date] = [:]
     private let webVideo = WebVideoResolver()
@@ -1023,6 +1061,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     private var nextEpisodeTask: Task<Void, Never>?
     private var prefetchAttempt: UUID?
     private var preparedEpisode: PreparedEpisode?
+    private var awaitingPreparedEpisode: (source: UUID, target: UUID)?
     private var playingPreparedEpisode: (session: UUID, deadline: Task<Void, Never>)?
     private var driveAuthorizationTask: Task<Void, Never>?
     private var requestID = UUID()
@@ -1056,6 +1095,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
             return old?.configuration != new?.configuration || old?.componentOverrides != new?.componentOverrides ||
                 old?.origin != new?.origin || old?.name != new?.name
         })
+        if !changed.isEmpty || previous.map(\.id) != current.map(\.id) { indexedSearchSources = nil }
         guard !changed.isEmpty else { return }
         catalogPages.remove { changed.contains($0.scope.sourceID) }
         catalogCategories.remove { changed.contains($0.sourceID) }
@@ -1074,20 +1114,38 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         compatibleSites[source.id] = sites
         return sites
     }
-    var searchSources: [VODSearchSource] {
-        vodSources.flatMap { source in
-            source.configuration.sites.compactMap { site in
-                guard site.searchable, service.supports(site), let runtime = source.runtimeSite(site.key) else { return nil }
-                return VODSearchSource(subscription: source.name, site: runtime)
+    var searchSources: [VODSearchSource] { searchSourceIndex.ordered }
+    func searchSource(id: String) -> VODSearchSource? { searchSourceIndex.byID[id] }
+
+    private var searchSourceIndex: (ordered: [VODSearchSource], byID: [String: VODSearchSource]) {
+        if let indexedSearchSources { return indexedSearchSources }
+        let ordered = vodSources.flatMap { source in
+            source.runtimeSites.compactMap { site -> VODSearchSource? in
+                guard site.searchable, service.supports(site) else { return nil }
+                return VODSearchSource(subscription: source.name, site: site)
             }
         }
+        let byID = Dictionary(ordered.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let index = (ordered, byID)
+        indexedSearchSources = index
+        return index
     }
 
-    func prewarmSearchAfterLaunch() async {
-        guard !didPrewarmSearch, let searchTransport else { return }
-        // Give the first window update priority over starting the background VM.
-        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-        guard !Task.isCancelled, !didPrewarmSearch,
+    var startupSearchPrewarmReady: Bool {
+        section == .discover && playback == nil && detail == nil && (!loading || (!showingSavedCatalogPage && !videos.isEmpty))
+    }
+
+    func prewarmSearchRuntime(waitingForCatalog: Bool) async {
+        guard let searchTransport else { return }
+        if waitingForCatalog {
+            guard !didPrewarmSearch, startupSearchPrewarmReady else { return }
+            // Give the first catalogue render time to finish before booting another VM.
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            guard !didPrewarmSearch, startupSearchPrewarmReady else { return }
+        } else {
+            guard section == .search, playback == nil else { return }
+        }
+        guard !Task.isCancelled,
               vodSources.contains(where: { source in
                   source.configuration.sites.contains { $0.searchable && $0.requiresCSP }
               }) else { return }
@@ -1123,19 +1181,31 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         let now = Date()
         return Set(hiddenDetails.compactMap { $0.value > now ? $0.key : nil })
     }
-    func loadDetail(_ video: Video, site: Site?) async throws -> Video {
+    func loadDetail(_ video: Video, site: Site?, prefetch: Bool = false) async throws -> Video {
+        try Task.checkCancellation()
         guard let site, video.lines.isEmpty else { return video }
         let key = detailKey(video, site: site)
         if let cached = titleDetails.value(for: key) { return cached }
-        if let pending = detailRequests[key] { return try await pending.task.value }
-        let lookup = browsingService
-        let id = UUID()
-        let task = Task { try await lookup.detail(video: video, site: site) }
-        detailRequests[key] = (id, task)
-        defer { if detailRequests[key]?.id == id { detailRequests.removeValue(forKey: key) } }
-        let loaded = try await task.value
-        guard detailRequests[key]?.id == id else { throw CancellationError() }
-        if !loaded.lines.isEmpty { titleDetails.store(loaded, for: key) }
+        let request: DetailRequest
+        if let pending = detailRequests[key] {
+            if !prefetch { detailRequests[key]?.isPrefetch = false }
+            request = pending
+        } else {
+            let lookup = browsingService
+            let id = UUID()
+            let task = Task { [weak self] in
+                defer { if self?.detailRequests[key]?.id == id { self?.detailRequests.removeValue(forKey: key) } }
+                let loaded = try await lookup.detail(video: video, site: site)
+                try Task.checkCancellation()
+                guard let self, detailRequests[key]?.id == id else { throw CancellationError() }
+                if !loaded.lines.isEmpty { titleDetails.store(loaded, for: key) }
+                return loaded
+            }
+            request = DetailRequest(id: id, task: task, isPrefetch: prefetch)
+            detailRequests[key] = request
+        }
+        let loaded = try await request.task.value
+        try Task.checkCancellation()
         return loaded
     }
     private func detailKey(_ video: Video, site: Site) -> DetailKey {
@@ -1149,22 +1219,26 @@ enum LiveLayout: String, CaseIterable, Identifiable {
             return
         }
         cancelDetailHover()
-        guard video.lines.isEmpty, service.supports(site), detail == nil, playback == nil,
-              canPrefetchDetail(site), titleDetails.value(for: key) == nil else { return }
+        // Direct HTTP requests can be cancelled. The Android Worker serializes
+        // crawler calls, so reserve it for explicit detail requests.
+        guard video.lines.isEmpty, site.supported, detail == nil, playback == nil,
+              titleDetails.value(for: key) == nil else { return }
         detailHover = (key, Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-            guard let self, !Task.isCancelled, detail == nil, playback == nil, detailRequests.isEmpty,
-                  canPrefetchDetail(site) else { return }
-            _ = try? await loadDetail(video, site: site)
+            guard let self, !Task.isCancelled, detail == nil, playback == nil, detailRequests.isEmpty else { return }
+            _ = try? await loadDetail(video, site: site, prefetch: true)
         })
     }
-    private func canPrefetchDetail(_ candidate: Site) -> Bool {
-        // Previews should never switch the foreground runtime to another crawler component.
-        !candidate.requiresCSP || (!loading && candidate.csp?.component == site?.csp?.component)
-    }
-    private func cancelDetailHover() {
-        detailHover?.task.cancel()
+    private func cancelDetailHover(keeping selection: DetailKey? = nil) {
+        guard let hover = detailHover else { return }
         detailHover = nil
+        hover.task.cancel()
+        guard detailRequests[hover.key]?.isPrefetch == true else { return }
+        if hover.key == selection {
+            detailRequests[hover.key]?.isPrefetch = false
+        } else {
+            detailRequests.removeValue(forKey: hover.key)?.task.cancel()
+        }
     }
     func checkDetail(_ video: Video, site: Site?, probeLimit: Int) async throws -> Video {
         let checked = await availability.filter([video], site: site, probeLimit: probeLimit).first
@@ -1198,7 +1272,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     }
     func switchPlaybackSource(to hit: VODSearchHit, current: Playback) async throws {
         guard playback?.sessionID == current.sessionID else { throw CancellationError() }
-        guard let source = searchSources.first(where: { $0.id == hit.source.id }),
+        guard let source = searchSource(id: hit.source.id),
               VODMatch.sameTitle(current.video, hit.video) else {
             throw TVError.message("片源已更改，请重新搜索。")
         }
@@ -1293,7 +1367,10 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     func refresh(append: Bool = false) {
         catalogTask?.cancel(); requestID = UUID(); let token = requestID
         catalogError = nil; catalogNeedsRepositorySelection = false
-        if !append { page = 1; pageCount = 1; videos = []; categories = []; visibleCatalogScope = nil }
+        if !append {
+            cancelDetailHover(); showingSavedCatalogPage = false
+            page = 1; pageCount = 1; videos = []; categories = []; visibleCatalogScope = nil
+        }
         if isDemo {
             videos = Demo.videos.filter { submittedQuery.isEmpty || $0.title.localizedCaseInsensitiveContains(submittedQuery) }; loading = false; pageCount = 1; return
         }
@@ -1308,6 +1385,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         let scope = CatalogScope(sourceID: source.id, site: requestedSite, isolated: isolated)
         let key = CatalogRequest(scope: scope, category: selectedCategory, search: search, page: targetPage)
         let cached = catalogPages.value(for: key)
+        let isHomePage = !append && !isolated && selectedCategory.isEmpty && submittedQuery.isEmpty && service.supports(requestedSite)
         let knownCategories = catalogCategories.value(for: scope) ?? (append && visibleCatalogScope == scope && !categories.isEmpty ? categories : nil)
         if let knownCategories { categories = knownCategories; visibleCatalogScope = scope }
         func makePage(_ entries: [Video]) -> [Video] {
@@ -1321,6 +1399,14 @@ enum LiveLayout: String, CaseIterable, Identifiable {
                 guard !Task.isCancelled, requestID == token else { return }
                 videos = makePage(preview)
                 page = targetPage; pageCount = cached.pageCount
+            } else if isHomePage, let snapshotKey = CatalogSnapshot.key(for: requestedSite, origin: source.origin) {
+                let snapshot = await preferenceWriter.load(CatalogSnapshot.self, key: CatalogSnapshot.preferenceKey)
+                guard !Task.isCancelled, requestID == token else { return }
+                if let snapshot, let preview = snapshot.preview(for: snapshotKey) {
+                    showingSavedCatalogPage = true
+                    categories = snapshot.categories
+                    videos = preview
+                }
             }
             do {
                 let loaded = try await lookup.catalogRefreshingCSP(source: source, siteID: selectedSiteID, category: selectedCategory,
@@ -1338,6 +1424,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
                     try sourceLibrary.replaceVOD(source.id, configuration: refreshed.configuration, name: source.name)
                     persistLibrary()
                 }
+                showingSavedCatalogPage = false
                 categories = loaded.categories ?? result.categories
                 page = targetPage; pageCount = result.pageCount
                 let fetchedKey = resultSite.map { site -> CatalogRequest in
@@ -1362,6 +1449,9 @@ enum LiveLayout: String, CaseIterable, Identifiable {
                 if videos != validatedPage { videos = validatedPage }
                 if let fetchedKey {
                     catalogPages.store(CatalogPage(videos: checked, pageCount: result.pageCount), for: fetchedKey)
+                }
+                if isHomePage, let resultSite, let snapshotKey = CatalogSnapshot.key(for: resultSite, origin: source.origin) {
+                    save(CatalogSnapshot(key: snapshotKey, videos: checked, categories: categories), key: CatalogSnapshot.preferenceKey)
                 }
                 loading = false
             } catch {
@@ -1582,11 +1672,11 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         return site
     }
     func show(_ video: Video, site: Site?, resume: LibraryEntry? = nil) {
-        cancelDetailHover()
         let current = refreshedSite(site)
-        let cached = current.flatMap { titleDetails.value(for: detailKey(video, site: $0)) }
+        let key = current.map { detailKey(video, site: $0) }
+        cancelDetailHover(keeping: video.lines.isEmpty ? key : nil)
+        let cached = key.flatMap { titleDetails.value(for: $0) }
         detail = DetailSelection(video: cached ?? video, site: current, resume: resume)
-        if current?.requiresCSP == true { Task { await cspRuntime.prepare() } }
     }
     func isFavorite(_ video: Video, site: Site?) -> Bool { favorites.contains { $0.id == LibraryEntry(video: video, site: site).id } }
     func toggleFavorite(_ video: Video, site: Site?) {
@@ -1598,30 +1688,26 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     func play(video: Video, site: Site?, line: PlayLine, index: Int, position: Double = 0, headers: [String: String]? = nil, live: Bool = false) {
         guard line.episodes.indices.contains(index) else { return }
         let requestHeaders = headers ?? site?.headers ?? [:]
+        let prefetchSession = playback.flatMap { current -> UUID? in
+            guard !live, !current.isLive, prefetchAttempt == current.sessionID, current.index + 1 == index,
+                  current.site == site, refreshedSite(site) == site, current.video.id == video.id,
+                  current.line == line, requestHeaders == (site?.headers ?? [:]) else { return nil }
+            return current.sessionID
+        }
         let prepared = preparedEpisode.flatMap { prepared -> PreparedEpisode? in
-            guard let current = playback, !live, prepared.session == current.sessionID, prepared.index == index,
-                  prepared.expires > prefetchClock.now, current.site == site, refreshedSite(site) == site,
-                  current.video.id == video.id, current.line == line, requestHeaders == (site?.headers ?? [:]) else { return nil }
+            guard prepared.session == prefetchSession, prepared.index == index, prepared.expires > prefetchClock.now else { return nil }
             return prepared
         }
-        cancelNextEpisodePreparation()
+        let waitingForPrefetch = prepared == nil && prefetchSession != nil && nextEpisodeTask != nil
+        if !waitingForPrefetch { cancelNextEpisodePreparation() }
         saveCurrentPosition(); playback?.cspLease?.stop()
         if site?.requiresCSP == true { catalogTask?.cancel(); requestID = UUID(); loading = false }
         playback = Playback(video: video, site: site, line: line, index: index, headers: requestHeaders, isLive: live)
         detail = nil
-        if let prepared, let session = playback?.sessionID {
-            cancelDriveAuthorization()
-            resolutionTask?.cancel(); resolutionID = UUID(); resolutionPosition = position
-            playback?.resolvedEpisode = Episode(name: line.episodes[index].name, url: prepared.url.absoluteString)
-            playback?.resolvedHeaders = prepared.headers
-            playback?.webPageURL = prepared.webPage
-            clearPreparedPlaybackAttempt()
-            playingPreparedEpisode = (session, Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(10)) } catch { return }
-                guard let self, !Task.isCancelled, !player.ready, playback?.sessionID == session else { return }
-                _ = retryPreparedEpisode()
-            })
-            startInternalPlayback(position: position)
+        if let prepared, let current = playback {
+            startPreparedPlayback(prepared, current: current, position: position)
+        } else if waitingForPrefetch, let prefetchSession, let target = playback?.sessionID {
+            waitForEpisodePreparation(source: prefetchSession, target: target, position: position)
         } else { startPlayback(position: position) }
         if !live {
             var item = LibraryEntry(video: video, site: site, episode: line.episodes[index], position: position)
@@ -1643,6 +1729,8 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         prefetchAttempt = current.sessionID
         nextEpisodeTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
+            var prepared: PreparedEpisode?
+            defer { finishEpisodePreparation(prepared, source: current.sessionID) }
             do {
                 let media: URL, mediaHeaders: [String: String], webPage: URL?
                 if crawler, let site = current.site {
@@ -1651,17 +1739,60 @@ enum LiveLayout: String, CaseIterable, Identifiable {
                 } else if let page, case let .media(url, fields) = try await webVideo.resolve(page, headers: headers) {
                     (media, mediaHeaders, webPage) = (url, fields, page)
                 } else { return }
-                guard !Task.isCancelled, playback?.sessionID == current.sessionID else { return }
-                preparedEpisode = PreparedEpisode(session: current.sessionID, index: index, url: media, headers: mediaHeaders,
-                                                  webPage: webPage, expires: prefetchClock.now + .seconds(60))
+                prepared = PreparedEpisode(session: current.sessionID, index: index, url: media, headers: mediaHeaders,
+                                           webPage: webPage, expires: prefetchClock.now + .seconds(60))
             } catch {
                 // Surface authorization and playback errors only on an explicit playback request.
             }
         }
     }
 
+    private func waitForEpisodePreparation(source: UUID, target: UUID, position: Double) {
+        cancelDriveAuthorization()
+        clearPreparedPlaybackAttempt()
+        resolutionTask?.cancel(); resolutionID = UUID(); resolutionPosition = position
+        awaitingPreparedEpisode = (source, target)
+        player.preparePlaybackResolution("正在解析播放地址…")
+        resolutionTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            guard let self, !Task.isCancelled, awaitingPreparedEpisode?.target == target, playback?.sessionID == target else { return }
+            startPlayback(position: position)
+        }
+    }
+
+    private func finishEpisodePreparation(_ prepared: PreparedEpisode?, source: UUID) {
+        guard !Task.isCancelled, prefetchAttempt == source else { return }
+        nextEpisodeTask = nil
+        if playback?.sessionID == source {
+            preparedEpisode = prepared
+        } else if let waiting = awaitingPreparedEpisode, waiting.source == source,
+                  let current = playback, current.sessionID == waiting.target {
+            awaitingPreparedEpisode = nil
+            if let prepared, prepared.index == current.index, refreshedSite(current.site) == current.site {
+                startPreparedPlayback(prepared, current: current, position: resolutionPosition)
+            } else { startPlayback(position: resolutionPosition) }
+        }
+    }
+
+    private func startPreparedPlayback(_ prepared: PreparedEpisode, current: Playback, position: Double) {
+        cancelDriveAuthorization()
+        resolutionTask?.cancel(); resolutionTask = nil; resolutionID = UUID(); resolutionPosition = position
+        playback?.resolvedEpisode = Episode(name: current.episode.name, url: prepared.url.absoluteString)
+        playback?.resolvedHeaders = prepared.headers
+        playback?.webPageURL = prepared.webPage
+        clearPreparedPlaybackAttempt()
+        let session = current.sessionID
+        playingPreparedEpisode = (session, Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            guard let self, !Task.isCancelled, !player.ready, playback?.sessionID == session else { return }
+            _ = retryPreparedEpisode()
+        })
+        startInternalPlayback(position: position)
+    }
+
     private func cancelNextEpisodePreparation() {
         nextEpisodeTask?.cancel(); nextEpisodeTask = nil; preparedEpisode = nil
+        awaitingPreparedEpisode = nil
     }
 
     private func retryPreparedEpisode() -> Bool {

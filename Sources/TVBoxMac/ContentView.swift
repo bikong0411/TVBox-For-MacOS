@@ -302,6 +302,9 @@ struct VideoCard: View {
                 Text(footnote ?? [video.year, video.area].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 10)).foregroundStyle(Theme.muted).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
             }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
         }.buttonStyle(.plain).onHover { hovered = $0; onHover?($0) }
+            .onDisappear {
+                if hovered { hovered = false; onHover?(false) }
+            }
     }
 }
 

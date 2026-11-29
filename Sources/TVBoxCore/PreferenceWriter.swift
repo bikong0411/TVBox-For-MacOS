@@ -11,5 +11,13 @@ public final class PreferenceWriter: @unchecked Sendable {
             if let data = try? JSONEncoder().encode(value) { defaults.set(data, forKey: key) }
         }
     }
+    public func load<T: Decodable & Sendable>(_ type: T.Type, key: String) async -> T? {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                let value = defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(type, from: $0) }
+                continuation.resume(returning: value)
+            }
+        }
+    }
     public func flush() { if DispatchQueue.getSpecific(key: key) == nil { queue.sync {} } }
 }

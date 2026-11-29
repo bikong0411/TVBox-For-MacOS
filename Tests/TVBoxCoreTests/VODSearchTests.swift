@@ -272,7 +272,7 @@ import Testing
         #expect(ids == ["ready"])
     }
 
-    @MainActor @Test func playbackSearchContinuesOnlyWhenABatchHasNoUsableEpisode() async {
+    @MainActor @Test func playbackSearchPausesAtAMatchAndCanResumeUncheckedSources() async {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [VODSearchProtocol.self]
         let service = TVService(session: URLSession(configuration: configuration))
@@ -282,16 +282,26 @@ import Testing
                 VODSearchSource(subscription: "Test", site: Site(key: "source-\(index)", name: "Source \(index)", type: 1,
                     api: fixture + "/batch-playback/\(firstMatch)/\(index)"))
             }
-            var checked = 0
+            var checked = [String]()
             var matches: [VODSearchHit] = []
             await service.searchPlaybackSources(sources, for: target, availability: availability(),
-                                                hasResults: { !matches.isEmpty }) { _, hits in
-                checked += 1
+                                                hasResults: { !matches.isEmpty }) { source, hits in
+                checked.append(source.id)
                 matches += hits
             }
-            #expect(checked == (firstMatch < 10 ? 10 : 20))
+            let checkedCount = firstMatch < 10 ? 4 : 14
+            #expect(Set(checked) == Set(sources.prefix(checkedCount).map(\.id)))
+            #expect(checked.count == checkedCount)
             #expect(matches.map(\.source.id) == ["source-\(firstMatch)"])
             #expect(matches.first?.video.lines.first?.name == "Working")
+
+            let remaining = sources.filter { !checked.contains($0.id) }
+            var resumed = [String]()
+            await service.searchPlaybackSources(remaining, for: target, availability: availability(), hasResults: { false }) { source, _ in
+                resumed.append(source.id)
+            }
+            #expect(Set(resumed) == Set(remaining.map(\.id)))
+            #expect(resumed.count == remaining.count)
         }
     }
 
@@ -371,6 +381,7 @@ private final class VODSearchProtocol: URLProtocol {
         }
         let queries = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
         let json: String
+        var delayed = false
         if url.path.hasPrefix("/queue-probe/") {
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self else { return }
@@ -390,6 +401,9 @@ private final class VODSearchProtocol: URLProtocol {
             let components = url.path.split(separator: "/")
             let found = (components.last == components.dropLast().last)
             let isDetail = queries?.contains(where: { $0.name == "ids" }) == true
+            if let match = components.dropLast().last.flatMap({ Int($0) }), let index = components.last.flatMap({ Int($0) }) {
+                delayed = !found && match / 10 == index / 10
+            }
             if found && isDetail {
                 json = #"{"list":[{"vod_id":"shared","vod_name":"Example Show","vod_year":"2024","vod_play_from":"Expired$$$Working","vod_play_url":"EP1$https://media.example.invalid/gone$$$第01集$https://media.example.invalid/ready"}]}"#
             } else if found {
@@ -401,9 +415,14 @@ private final class VODSearchProtocol: URLProtocol {
             json = #"{"list":[{"vod_id":"shared","vod_name":"Example Show","vod_year":"2024"}]}"#
         }
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(json.utf8))
-        client?.urlProtocolDidFinishLoading(self)
+        let send = { [weak self] in
+            guard let self else { return }
+            self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            self.client?.urlProtocol(self, didLoad: Data(json.utf8))
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+        if delayed { DispatchQueue.global().asyncAfter(deadline: .now() + 0.35) { send() } }
+        else { send() }
     }
     override func stopLoading() {}
 }
