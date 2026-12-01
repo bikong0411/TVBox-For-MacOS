@@ -11,11 +11,13 @@ project=Path(__file__).resolve().parent.parent
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--arch',choices=['arm64','x86_64','universal'],default=platform.machine())
 parser.add_argument('--build-root',type=Path,default=project/'.build/csp-runtime')
+parser.add_argument('--allow-cold-template',action='store_true',help='Use the clean data template if factory prewarming times out')
 args=parser.parse_args();root=args.build_root.resolve();root.mkdir(parents=True,exist_ok=True)
 host=platform.machine();arches=['arm64','x86_64'] if args.arch=='universal' else [args.arch]
 scripts=project/'scripts/csp';destination=project/'Vendor/CSPRuntime'
 sys.path.insert(0,str(scripts))
 from download import fetch as verified_fetch
+from prewarm import TIMEOUT_EXIT_STATUS
 environment=dict(os.environ,CSP_BUILD_ROOT=str(root))
 def run(command,**kwargs):subprocess.run([str(x) for x in command],env=environment,check=True,**kwargs)
 def sha(path):
@@ -151,8 +153,14 @@ else:
     factory=[sys.executable,scripts/'prewarm.py','--assets',destination,'--build-root',root,'--image-tool',image_tool,'--e2fsprogs',e2fs]
     # Hosted macOS runners may not provide nested hardware virtualization.
     if host!='arm64' or os.environ.get('GITHUB_ACTIONS')=='true':factory.append('--emulate')
-    run(factory)
-    shutil.copy2(destination/'data-template.qcow2',factory_cache);factory_stamp.write_text(factory_hash)
+    try:
+        run(factory)
+    except subprocess.CalledProcessError as error:
+        if not args.allow_cold_template or error.returncode != TIMEOUT_EXIT_STATUS:
+            raise
+        print('Factory prewarming timed out. Packaging the clean data template; the first CSP use will initialize Android.',flush=True)
+    else:
+        shutil.copy2(destination/'data-template.qcow2',factory_cache);factory_stamp.write_text(factory_hash)
 manifest['files']['data-template.qcow2']=sha(destination/'data-template.qcow2')
 (destination/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
 print('Prepared standalone CSP runtime for',', '.join(arches),flush=True)

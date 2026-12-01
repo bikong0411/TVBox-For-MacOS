@@ -40,6 +40,7 @@ python3 scripts/csp/package-sources.py
 单独构建 Intel 时将 `--arch universal` 改为 `--arch x86_64`，应用构建参数改为 `intel`。
 下载和构建缓存位于 `.build/csp-runtime`，输出位于 `Vendor/CSPRuntime`。
 GitHub Actions 对每种原生 Mac 架构执行同样的流程，并附带对应源码包。
+Intel CI 若在启动监控进程或初始化 Android 时超时，会使用未预热的干净数据模板继续打包。用户首次使用 CSP 接口时会完成初始化。运行时文件校验、启动报错和镜像处理失败仍会终止构建。
 
 `Helpers/CSPRuntimeHost.swift` 管理 QEMU 和私有网络辅助进程，通过匿名管道跟随 TVBox 生命周期。
 正常退出、父进程崩溃导致的管道关闭，以及辅助进程收到 SIGTERM / SIGINT，都会触发有时限的关机与进程清理。
