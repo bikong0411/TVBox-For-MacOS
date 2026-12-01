@@ -5,12 +5,12 @@ import Network
 /// randomly mapped resources; clients cannot supply an arbitrary upstream URL.
 public final class CastMediaRelay: @unchecked Sendable {
     private struct Resource { var url: URL; var touched: Date }
-    private let queue = DispatchQueue(label: "TVBox.cast.relay")
+    private let queue: DispatchQueue
     private let source: URL
     private let headers: [String: String]
     private let peer: String
     private let token = UUID().uuidString
-    private let configuration = URLSessionConfiguration.ephemeral
+    private let upstream: RelayHTTPUpstream
     private var resources: [String: Resource] = [:]
     private var keys: [URL: String] = [:]
     private var rootKey = ""
@@ -20,9 +20,10 @@ public final class CastMediaRelay: @unchecked Sendable {
     private var clients: [UUID: NWConnection] = [:]
     private var transfers: [UUID: RelayHTTPTransfer] = [:]
     public init(source: URL, headers: [String: String], peer: String) {
+        let queue = DispatchQueue(label: "TVBox.cast.relay")
+        self.queue = queue
         self.source = source; self.headers = headers; self.peer = peer
-        configuration.timeoutIntervalForRequest = 20; configuration.timeoutIntervalForResource = 24 * 3600
-        configuration.urlCache = nil; configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        upstream = RelayHTTPUpstream(queue: queue)
     }
     public func start() async throws -> URL {
         let route = try await Task.detached { try LANIPv4.route(to: self.peer) }.value
@@ -81,10 +82,14 @@ public final class CastMediaRelay: @unchecked Sendable {
             self.listener?.cancel(); self.listener = nil
             let clients = self.clients.values; self.clients.removeAll()
             self.transfers.values.forEach { $0.cancel() }; self.transfers.removeAll()
+            self.upstream.stop()
             clients.forEach { $0.cancel() }; self.resources.removeAll(); self.keys.removeAll(); self.base = nil
         }
     }
-    deinit { listener?.cancel(); transfers.values.forEach { $0.cancel() }; clients.values.forEach { $0.cancel() } }
+    deinit {
+        listener?.cancel(); clients.values.forEach { $0.cancel() }
+        queue.async { [upstream] in upstream.stop() }
+    }
     public static func mime(_ url: URL) -> String {
         switch url.pathExtension.lowercased() {
         case "m3u8": return "application/vnd.apple.mpegurl"
@@ -168,15 +173,17 @@ public final class CastMediaRelay: @unchecked Sendable {
             // endpoints must still be rewritten and measured for the receiver.
             upstream.httpMethod = "GET"
             if !hls, let range { upstream.setValue(range, forHTTPHeaderField: "Range") }
+            let sameOrigin = Self.sameOrigin(resource.url, self.source)
+            upstream.httpShouldHandleCookies = sameOrigin
             for (key, value) in self.headers {
-                if Self.sameOrigin(resource.url, self.source) || ["user-agent", "referer"].contains(key.lowercased()) {
+                if sameOrigin || ["user-agent", "referer"].contains(key.lowercased()) {
                     upstream.setValue(value, forHTTPHeaderField: key)
                 }
             }
-            let transfer = RelayHTTPTransfer(connection: connection, queue: self.queue, configuration: self.configuration, request: upstream,
+            let transfer = RelayHTTPTransfer(connection: connection, queue: self.queue, request: upstream,
                                              head: method == "HEAD", hls: hls,
                                              rewrite: { [weak self] body, finalURL in guard let self else { throw CancellationError() }; return try self.rewrite(body, from: finalURL) })
-            self.transfers[id] = transfer; transfer.start()
+            self.transfers[id] = transfer; transfer.start(on: self.upstream)
         }
     }
     private func serveFile(_ url: URL, method: String, range: String?, connection: NWConnection) {
@@ -241,15 +248,66 @@ public final class CastMediaRelay: @unchecked Sendable {
     }
 }
 
-private final class RelayHTTPTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+/// Keeps a connection pool per playback. Map callbacks back to the individual
+/// transfers on the relay queue so their backpressure and cancellation stay local.
+private final class RelayHTTPUpstream: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let queue: DispatchQueue
+    private var session: URLSession?
+    private var transfers: [Int: RelayHTTPTransfer] = [:]
+
+    init(queue: DispatchQueue) { self.queue = queue }
+
+    func task(for request: URLRequest, transfer: RelayHTTPTransfer) -> URLSessionDataTask {
+        let session: URLSession
+        if let current = self.session { session = current }
+        else {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.timeoutIntervalForRequest = 20; configuration.timeoutIntervalForResource = 24 * 3600
+            configuration.urlCache = nil; configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+            configuration.urlCredentialStorage = nil
+            let operations = OperationQueue(); operations.maxConcurrentOperationCount = 1; operations.underlyingQueue = queue
+            session = URLSession(configuration: configuration, delegate: self, delegateQueue: operations)
+            self.session = session
+        }
+        let task = session.dataTask(with: request)
+        transfers[task.taskIdentifier] = transfer
+        return task
+    }
+
+    func stop() {
+        transfers.removeAll()
+        session?.invalidateAndCancel()
+        session = nil
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let transfer = transfers[task.taskIdentifier] else { completionHandler(nil); return }
+        completionHandler(transfer.redirect(request, from: response))
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let transfer = transfers[dataTask.taskIdentifier] else { completionHandler(.cancel); return }
+        transfer.receive(response, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        transfers[dataTask.taskIdentifier]?.receive(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        transfers.removeValue(forKey: task.taskIdentifier)?.finish(error)
+    }
+}
+
+private final class RelayHTTPTransfer: @unchecked Sendable {
     private let connection: NWConnection
     private let queue: DispatchQueue
-    private let configuration: URLSessionConfiguration
     private let request: URLRequest
     private let head: Bool
     private var hls: Bool
     private let rewrite: (Data, URL) throws -> Data
-    private var session: URLSession?
     private var task: URLSessionDataTask?
     private var response: HTTPURLResponse?
     private var pending: [Data] = []
@@ -260,32 +318,32 @@ private final class RelayHTTPTransfer: NSObject, URLSessionDataDelegate, @unchec
     private var cancelled = false
     private var chunked = false
     private var manifest = Data()
-    init(connection: NWConnection, queue: DispatchQueue, configuration: URLSessionConfiguration, request: URLRequest,
+    init(connection: NWConnection, queue: DispatchQueue, request: URLRequest,
          head: Bool, hls: Bool, rewrite: @escaping (Data, URL) throws -> Data) {
-        self.connection = connection; self.queue = queue; self.configuration = configuration; self.request = request
+        self.connection = connection; self.queue = queue; self.request = request
         self.head = head; self.hls = hls; self.rewrite = rewrite
     }
-    func start() {
-        let operations = OperationQueue(); operations.maxConcurrentOperationCount = 1; operations.underlyingQueue = queue
-        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: operations)
-        self.session = session
-        task = session.dataTask(with: request); task?.resume()
+    func start(on upstream: RelayHTTPUpstream) {
+        task = upstream.task(for: request, transfer: self)
+        task?.resume()
     }
-    func cancel() { cancelled = true; task?.cancel(); session?.invalidateAndCancel(); session = nil }
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+    func cancel() { cancelled = true; task?.cancel(); task = nil }
+
+    func redirect(_ request: URLRequest, from response: HTTPURLResponse) -> URLRequest? {
+        guard !cancelled else { return nil }
         var redirected = request
         if let previous = response.url, let target = request.url, !CastMediaRelay.sameOrigin(previous, target) {
             // A fresh request also drops CFNetwork's inherited redirect headers.
             redirected = URLRequest(url: target, cachePolicy: request.cachePolicy, timeoutInterval: request.timeoutInterval)
             redirected.httpMethod = request.httpMethod
+            redirected.httpShouldHandleCookies = false
             redirected.allHTTPHeaderFields = request.allHTTPHeaderFields?.filter {
                 ["user-agent", "referer", "range", "accept"].contains($0.key.lowercased())
             }
         }
-        completionHandler(redirected)
+        return redirected
     }
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+    func receive(_ response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard !cancelled, let response = response as? HTTPURLResponse else { completionHandler(.cancel); return }
         self.response = response
         hls = hls || (response.mimeType?.lowercased().contains("mpegurl") == true)
@@ -302,7 +360,7 @@ private final class RelayHTTPTransfer: NSObject, URLSessionDataDelegate, @unchec
         }
         completionHandler(.allow)
     }
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    func receive(_ data: Data) {
         guard !cancelled else { return }
         if hls {
             guard manifest.count + data.count <= 2 * 1024 * 1024 else { cancel(); connection.cancel(); return }
@@ -313,9 +371,9 @@ private final class RelayHTTPTransfer: NSObject, URLSessionDataDelegate, @unchec
             } else { enqueue(data) }
         }
     }
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    func finish(_ error: Error?) {
+        task = nil
         guard !cancelled else { return }
-        defer { session.finishTasksAndInvalidate(); self.session = nil }
         if head && !hls && response != nil { return }
         if let _ = error {
             if response == nil { enqueue(CastMediaRelay.responseHeader(502, ["Content-Length": "0"])) }

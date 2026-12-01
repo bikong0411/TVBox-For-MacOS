@@ -54,7 +54,7 @@ struct DetailView: View {
 
     private var overview: some View {
         HStack(alignment: .top, spacing: 16) {
-            PosterView(video: video).frame(width: 86, height: 120).clipShape(RoundedRectangle(cornerRadius: 9))
+            PosterView(video: video, priority: .detail).frame(width: 86, height: 120).clipShape(RoundedRectangle(cornerRadius: 9))
             VStack(alignment: .leading, spacing: 7) {
                 let metadata = [video.year, video.area, video.note].filter { !$0.isEmpty }.joined(separator: " · ")
                 if !metadata.isEmpty { Text(metadata).lineLimit(1) }

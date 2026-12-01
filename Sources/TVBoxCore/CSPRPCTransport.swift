@@ -54,36 +54,29 @@ private enum CSPWorkerFailure: LocalizedError {
 
 /// The Mac downloads a component as data; only the Android worker loads it.
 public actor CSPRPCTransport: CSPTransport {
-    private struct VerifiedComponent: Sendable {
-        let bytes: Data
-        let hash: String
-    }
+    private typealias VerifiedComponent = CSPComponentCache.Component
 
     private let runtime: any CSPRuntimeProvider
-    private let upstream: URLSession
+    private let componentCache: CSPComponentCache
     private let local: URLSession
     private let callTimeout: TimeInterval
     private let searchTimeout: TimeInterval
     private let transientSessions: Bool
     private let backgroundIdle: Duration
-    private var components: [CSPComponent: VerifiedComponent] = [:]
-    private var componentOrder: [CSPComponent] = []
-    private var componentBytes = 0
-    private let componentCacheBytes: Int
-    private var downloading: [CSPComponent: Task<VerifiedComponent, Error>] = [:]
     private var loads: [String: Task<Void, Error>] = [:]
     private var calls: [String: Task<Data, Error>] = [:]
     private var busy = false
     private var waiters: [(UUID, CheckedContinuation<Void, Error>)] = []
     private var idleTask: Task<Void, Never>?
     private var preparingForSearch = false
-    public init(runtime: any CSPRuntimeProvider, session: URLSession = .shared, transientSessions: Bool = false) {
-        self.init(runtime: runtime, session: session, localOverride: nil, transientSessions: transientSessions)
+    public init(runtime: any CSPRuntimeProvider, session: URLSession = .shared, transientSessions: Bool = false,
+                componentCache: CSPComponentCache? = nil) {
+        self.init(runtime: runtime, session: session, localOverride: nil, transientSessions: transientSessions, componentCache: componentCache)
     }
     init(runtime: any CSPRuntimeProvider, session: URLSession, localOverride: URLSession?, transientSessions: Bool = false,
-         componentCacheBytes: Int = 64 * 1024 * 1024, backgroundIdle: Duration = .seconds(60)) {
-        self.runtime = runtime; upstream = session; self.transientSessions = transientSessions
-        self.componentCacheBytes = componentCacheBytes
+         componentCacheBytes: Int = 64 * 1024 * 1024, backgroundIdle: Duration = .seconds(60), componentCache: CSPComponentCache? = nil) {
+        self.runtime = runtime; self.transientSessions = transientSessions
+        self.componentCache = componentCache ?? CSPComponentCache(session: session, byteLimit: componentCacheBytes)
         self.backgroundIdle = backgroundIdle
         #if arch(x86_64)
         callTimeout = 180
@@ -97,59 +90,6 @@ public actor CSPRPCTransport: CSPTransport {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = callTimeout + 10; configuration.timeoutIntervalForResource = callTimeout + 15
         local = localOverride ?? URLSession(configuration: configuration, delegate: CSPNoRedirect(), delegateQueue: nil)
-    }
-    private func component(_ definition: CSPComponent, timeout: TimeInterval = 30) async throws -> VerifiedComponent {
-        if let cached = components[definition] {
-            componentOrder.removeAll { $0 == definition }
-            componentOrder.append(definition)
-            return cached
-        }
-        if let task = downloading[definition] { return try await task.value }
-        let session = upstream
-        let task = Task<VerifiedComponent, Error> {
-            let data: Data
-            if definition.url.isFileURL {
-                let size = try definition.url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max
-                guard size <= 16 * 1024 * 1024 else { throw TVError.message("爬虫组件超过 16 MB。") }
-                data = try Data(contentsOf: definition.url)
-            } else {
-                var request = URLRequest(url: definition.url, timeoutInterval: timeout)
-                // The same unversioned URL often serves a new JAR. Only our
-                // already-verified in-memory task may be reused across calls.
-                request.cachePolicy = .reloadIgnoringLocalCacheData
-                request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-                request.setValue("no-cache", forHTTPHeaderField: "Pragma")
-                request.setValue("TVBoxMac/1.0", forHTTPHeaderField: "User-Agent")
-                let (bytes, response) = try await session.bytes(for: request)
-                guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode) else { throw TVError.message("无法下载爬虫组件，请刷新源配置后重试。") }
-                var result = Data()
-                for try await byte in bytes {
-                    if result.count >= 16 * 1024 * 1024 { throw TVError.message("爬虫组件超过 16 MB。") }
-                    result.append(byte)
-                }
-                data = result
-            }
-            guard data.starts(with: [0x50, 0x4b]) else { throw TVError.message("下载内容不是有效的 JAR 组件，请刷新源配置。") }
-            let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-            if let algorithm = definition.algorithm, let expected = definition.digest {
-                let digest = algorithm == .sha256 ? hash : Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
-                guard digest == expected else { throw CSPFailure.componentChecksumMismatch }
-            }
-            return VerifiedComponent(bytes: data, hash: hash)
-        }
-        downloading[definition] = task
-        defer { downloading.removeValue(forKey: definition) }
-        let verified = try await task.value
-        if verified.bytes.count <= componentCacheBytes {
-            while components.count >= 32 || componentBytes + verified.bytes.count > componentCacheBytes {
-                let oldest = componentOrder.removeFirst()
-                componentBytes -= components.removeValue(forKey: oldest)?.bytes.count ?? 0
-            }
-            components[definition] = verified
-            componentBytes += verified.bytes.count
-            componentOrder.append(definition)
-        }
-        return verified
     }
     public func invoke(site: Site, command: CSPCommand, arguments: [String: String]) async throws -> Data {
         try await perform(site: site, command: command, arguments: arguments).data
@@ -204,8 +144,8 @@ public actor CSPRPCTransport: CSPTransport {
         guard let playbackComponent = playbackSite.csp?.component, let configComponent = configurationSite.csp?.component else {
             throw CSPDriveAuthorization.Error.unavailable
         }
-        let identity = try await component(playbackComponent).hash
-        guard try await component(configComponent).hash == identity else { throw CSPDriveAuthorization.Error.unavailable }
+        let identity = try await componentCache.component(playbackComponent).hash
+        guard try await componentCache.component(configComponent).hash == identity else { throw CSPDriveAuthorization.Error.unavailable }
         let home = try await invoke(site: configurationSite, command: .home, arguments: [:])
         guard let category = try Parser.catalog(home, resolveEpisodeURLs: false).categories.first(where: { provider.matches($0.name) }) else {
             throw CSPDriveAuthorization.Error.unavailable
@@ -288,7 +228,7 @@ public actor CSPRPCTransport: CSPTransport {
         defer { if transientSessions { leaveBackgroundQueue() } }
         try Task.checkCancellation()
         await runtime.prepare()
-        let verified = try await component(definition.component, timeout: timeout ?? 30)
+        let verified = try await componentCache.component(definition.component, timeout: timeout ?? 30)
         try Task.checkCancellation()
         var connection = try await runtime.connection(componentHash: verified.hash)
         do {

@@ -1304,12 +1304,13 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         } else {
             storage = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("TVBoxMac/CSPRuntime", isDirectory: true)
         }
+        let componentCache = CSPComponentCache()
         let runtime = CSPBundledRuntime(assets: assets, storage: storage)
         cspRuntime = runtime
-        service = TVService(csp: runtime.available ? CSPRPCTransport(runtime: runtime) : nil)
+        service = TVService(csp: runtime.available ? CSPRPCTransport(runtime: runtime, componentCache: componentCache) : nil)
         let worker = CSPBundledRuntime(assets: assets, storage: storage.appendingPathExtension("search"), preferWorkerRestart: true)
         searchRuntime = worker
-        let transport = worker.available ? CSPRPCTransport(runtime: worker, transientSessions: true) : nil
+        let transport = worker.available ? CSPRPCTransport(runtime: worker, transientSessions: true, componentCache: componentCache) : nil
         searchTransport = transport
         searchService = TVService(csp: transport)
         // The normal application domain is selected by .standard. Passing the

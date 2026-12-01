@@ -311,6 +311,7 @@ struct VideoCard: View {
 struct PosterView: View {
     let video: Video
     var index: Int? = nil
+    var priority: PosterThumbnailLoader.Priority = .grid
     @Environment(\.displayScale) private var displayScale
     @State private var thumbnail: (url: URL, image: CGImage)?
     private static let palette: [[Color]] = [
@@ -345,7 +346,7 @@ struct PosterView: View {
                 guard let request else { return }
                 let image: CGImage?
                 if let cached { image = cached }
-                else { image = try? await loader.thumbnail(for: request) }
+                else { image = try? await loader.thumbnail(for: request, priority: priority) }
                 guard let image, !Task.isCancelled else { return }
                 thumbnail = (request.url, image)
             }

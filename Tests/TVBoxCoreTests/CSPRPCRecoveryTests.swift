@@ -82,6 +82,41 @@ private actor WarmingRuntime: CSPRuntimeProvider {
         #expect(RecoveryProtocol.downloads(prefix) == ["a", "b", "c", "b"])
     }
 
+    @Test func searchAndPlaybackShareAVerifiedJarButLoadTheirOwnWorkers() async throws {
+        let prefix = UUID().uuidString
+        let options = URLSessionConfiguration.ephemeral
+        options.protocolClasses = [RecoveryProtocol.self]
+        let session = URLSession(configuration: options)
+        defer { session.invalidateAndCancel() }
+        let endpoint = try #require(URL(string: "http://127.0.0.1:18793"))
+        let tokens = ["search", "play"].map { name in
+            SHA256.hash(data: Data((prefix + name).utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        for token in tokens { RecoveryProtocol.register(token, persistent: false) }
+        let cache = CSPComponentCache(session: session)
+        let search = CSPRPCTransport(runtime: RecoveryRuntime(worker: try CSPWorkerConnection(endpoint: endpoint, token: tokens[0])),
+                                     session: session, localOverride: session, transientSessions: true, componentCache: cache)
+        let foreground = CSPRPCTransport(runtime: RecoveryRuntime(worker: try CSPWorkerConnection(endpoint: endpoint, token: tokens[1])),
+                                         session: session, localOverride: session, componentCache: cache)
+        let bytes = Data([0x50, 0x4b, 1, 2])
+        let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let address = "https://jar.fixture.invalid/\(prefix)/shared"
+        let component = try CSPComponent("\(address);sha256;\(hash)")
+        let definition = try CSPDefinition(component: component, api: "csp_Fixture")
+        let site = Site(key: "fixture", name: "Fixture", type: 3, api: "csp_Fixture", csp: definition)
+
+        async let result = search.invokeForSearch(site: site, command: .detail, arguments: ["id": "1"])
+        async let play = foreground.playback(site: site, arguments: ["id": "direct"])
+        let (_, playback) = try await (result, play)
+        #expect(playback.url.absoluteString == "https://media.fixture.invalid/episode.mp4")
+        #expect(RecoveryProtocol.downloads(prefix) == ["shared"])
+        for token in tokens { #expect(RecoveryProtocol.counts(token).loads == 1) }
+
+        let changed = try CSPComponent("\(address);sha256;\(String(repeating: "0", count: 64))")
+        await #expect(throws: CSPFailure.componentChecksumMismatch) { try await cache.component(changed) }
+        #expect(RecoveryProtocol.downloads(prefix) == ["shared"])
+    }
+
     @Test func prefetchReturnsDirectMediaAndLeavesRuntimeLocalOrLoginResultsForForeground() async throws {
         let jar = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jar")
         try Data([0x50, 0x4b, 1, 2]).write(to: jar)
