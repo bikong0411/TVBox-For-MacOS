@@ -92,7 +92,9 @@ jobs:
         env:
           BUILD_ARCH: ${{ matrix.arch }}
         run: |
-          python3 scripts/prepare-csp-runtime.py --arch "$BUILD_ARCH"
+          factory_options=()
+          if [[ "$BUILD_ARCH" == x86_64 ]]; then factory_options+=(--allow-cold-template); fi
+          python3 scripts/prepare-csp-runtime.py --arch "$BUILD_ARCH" "${factory_options[@]}"
           test -s Vendor/CSPRuntime/manifest.json
 
       - name: Run Core tests
@@ -178,7 +180,12 @@ jobs:
             gh release upload "$RELEASE_TAG" ./appcast-*.xml --clobber
             gh release edit "$RELEASE_TAG" --draft=false
           else
+            notes_file="../release-notes/$RELEASE_TAG.md"
+            notes_args=(--generate-notes)
+            if [[ -s "$notes_file" ]]; then
+              notes_args=(--notes-file "$notes_file")
+            fi
             gh release create "$RELEASE_TAG" ./*.zip ./*.sha256 ./appcast-*.xml \
-              --draft --verify-tag --title "TVBox $RELEASE_TAG" --generate-notes
+              --draft --verify-tag --title "TVBox $RELEASE_TAG" "${notes_args[@]}"
             gh release edit "$RELEASE_TAG" --draft=false
           fi
