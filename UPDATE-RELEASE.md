@@ -27,6 +27,8 @@
 - 若上一版正式包可用，会为符合条件的架构附上 `TVBox-macOS-Intel.delta` 或 `TVBox-macOS-AppleSilicon.delta`；
 - CSP 运行时对应源码包。
 
+如需自定义 Release 说明，在仓库根目录的 `release-notes/` 下添加与标签同名的 Markdown 文件。例如发布 `v1.0.6` 时，先将 `release-notes/v1.0.6.md` 与源码一起提交，再推送指向该提交的标签。首次创建 Release 时，工作流会读取该文件作为正文。文件缺失或为空时，使用 GitHub 自动生成的说明。重新打包已有 Release 时，保留原发布说明。
+
 应用使用 `https://github.com/bikong0411/TVBox-For-MacOS/releases/latest/download/appcast-Intel.xml` 或 `appcast-AppleSilicon.xml`。版本来源是正式 Release，不读取保留 14 天的 Actions 临时附件。
 
 发布时按架构下载并验证上一版正式 Release 的原始 ZIP 和签名清单，再生成到新版的差分。只有旧版构建号及应用内容匹配才会使用差分；没有差分可用或补丁应用失败时，Sparkle 回退到完整 ZIP。发布日志会记录差分和完整包的大小。
