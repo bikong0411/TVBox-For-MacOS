@@ -85,6 +85,25 @@ import TVBoxCore
             try await Task.sleep(nanoseconds: 800_000_000)
             try require(controller.playing && controller.dlna.selectedDevice == nil, "Old cast callback paused new playback")
             controller.stop(); try await Task.sleep(nanoseconds: 400_000_000)
+
+            let directSource = URL(string: "http://media.fixture.invalid/test.mp4?quality=hd")!
+            try await controller.dlna.connect(to: device, source: directSource, headers: [:], title: "Direct check",
+                                              position: 0, paused: false, isLive: false, direct: true)
+            try require(controller.dlna.connected && controller.dlna.directPlayback, "Direct casting never connected")
+            try await remote("direct_reads", equals: 1)
+            let (data, _) = try await inspection.data(from: base.appendingPathComponent("state"))
+            let remoteState = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            try require(remoteState?["uri"] as? String == directSource.absoluteString, "Direct casting replaced the original address")
+            await controller.dlna.disconnect().value
+            do {
+                try await controller.dlna.connect(to: device, source: directSource, headers: ["Referer": "fixture"],
+                                                  title: "Headers check", position: 0, paused: false, isLive: false, direct: true)
+                throw TVError.message("Direct casting accepted a source that needs headers")
+            } catch {
+                try require(controller.dlna.error != nil && !controller.dlna.connected, "Missing ineligible source error")
+                try await remote("direct_reads", equals: 1)
+            }
+            print("PASS: receiver fetched the original direct URL; sources requiring headers cannot use direct casting")
             print("ALL DLNA CHECKS PASSED")
         } catch { fputs("FAIL: \(error.localizedDescription)\n", stderr); exit(1) }
     }

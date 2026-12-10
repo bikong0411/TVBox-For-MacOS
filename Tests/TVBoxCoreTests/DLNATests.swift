@@ -3,6 +3,18 @@ import Testing
 @testable import TVBoxCore
 
 @Suite struct DLNATests {
+    @Test func directCastingRequiresNetworkMediaWithoutCustomHeaders() {
+        let media = URL(string: "https://media.example.com/video.M3U8?quality=hd")!
+        #expect(DLNAProtocol.canCastDirectly(media, headers: [:]))
+        #expect(!DLNAProtocol.canCastDirectly(media, headers: ["Cookie": "fixture=yes"]))
+        for raw in ["file:///tmp/video.mp4", "http://127.0.0.2/video.mp4",
+                    "http://192.168.0.1/video.mp4", "http://localhost./video.mp4",
+                    "https://media.local/video.m3u8", "https://user@media.example.com/video.mp4",
+                    "https://media.example.com/player", "https://media.example.com/live.flv"] {
+            #expect(!DLNAProtocol.canCastDirectly(URL(string: raw)!, headers: [:]))
+        }
+    }
+
     private let location = URL(string: "http://192.168.1.8:1234/device.xml")!
     @Test func parsesDeviceAndRejectsForeignControls() throws {
         let xml = """

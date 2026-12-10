@@ -48,6 +48,7 @@ struct DLNAPlaybackState: Equatable {
     private var relay: CastMediaRelay?
     private var remux: LiveRemuxSession?
     private var activity: NSObjectProtocol?
+    private(set) var directPlayback = false
     private var live = false
     private var ended = false
     private var rejectedActions: Set<String> = []
@@ -96,33 +97,44 @@ struct DLNAPlaybackState: Equatable {
         }, finished: { [weak self] in self?.airPlaySearching = false })
     }
     func connect(to device: DLNADevice, source: URL, headers: [String: String], title: String,
-                 position: Double, paused: Bool, isLive: Bool) async throws {
+                 position: Double, paused: Bool, isLive: Bool, direct: Bool = false) async throws {
         let previous = disconnect()
         let completion = CastConnectionCompletion(); connectionCompletion = completion
         defer { completion.finish(); if connectionCompletion === completion { connectionCompletion = nil } }
         let token = UUID(); generation = token; selectedDevice = device
         connecting = true; connected = false; live = isLive; ended = false; error = nil
+        directPlayback = direct && !device.isAirPlayVideo
         rejectedActions = []; hasPlayed = false
         airPlayPauseRequested = paused
         status = "正在连接电视…"
         var localRelay: CastMediaRelay?
+        var sentToReceiver = false
         do {
             await previous.value
             try check(token)
             var source = source
-            if isLive && source.pathExtension.lowercased() == "flv" {
-                status = "正在准备电视可播放的直播…"
-                let session = try LiveRemuxSession(helperURL: LiveRemuxSession.bundledHelperURL)
-                remux = session; source = try await session.start(input: source, headers: headers)
-                try check(token)
-            }
             guard let peer = device.transport.controlURL.host, LANIPv4.isLocal(peer) else {
                 throw TVError.message("电视没有提供可访问的局域网地址。")
             }
-            let relay = CastMediaRelay(source: source, headers: headers, peer: peer)
-            localRelay = relay; self.relay = relay
-            let address = try await relay.start(); try check(token)
+            let address: URL
+            if directPlayback {
+                guard DLNAProtocol.canCastDirectly(source, headers: headers) else {
+                    throw TVError.message(L10n.string("此片源需要 Mac 中转。请关闭电视直连，或换一个电视可直接访问的片源。"))
+                }
+                address = source
+            } else {
+                if isLive && source.pathExtension.lowercased() == "flv" {
+                    status = "正在准备电视可播放的直播…"
+                    let session = try LiveRemuxSession(helperURL: LiveRemuxSession.bundledHelperURL)
+                    remux = session; source = try await session.start(input: source, headers: headers)
+                    try check(token)
+                }
+                let relay = CastMediaRelay(source: source, headers: headers, peer: peer)
+                localRelay = relay; self.relay = relay
+                address = try await relay.start(); try check(token)
+            }
             status = "正在发送视频到电视…"
+            sentToReceiver = true
             if device.isAirPlayVideo {
                 try await client.playAirPlayVideo(address, on: device)
             } else {
@@ -159,7 +171,9 @@ struct DLNAPlaybackState: Equatable {
             try await refresh(device, token: token)
             try check(token)
             connected = true; hasPlayed = true; connecting = false
-            activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "电视投屏需要持续提供视频")
+            if !directPlayback {
+                activity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "电视投屏需要持续提供视频")
+            }
             pollTask = Task { [weak self] in
                 var failures = 0
                 while !Task.isCancelled {
@@ -181,9 +195,12 @@ struct DLNAPlaybackState: Equatable {
             localRelay?.stop()
             if generation == token {
                 connecting = false; connected = false; status = "投屏未能开始"
-                self.error = friendly(error); releaseMedia()
+                self.error = directPlayback && sentToReceiver
+                    ? L10n.string("电视无法直连此片源。请关闭电视直连重试，或换一个片源。")
+                    : friendly(error)
+                releaseMedia()
                 // A failed start must not leave the television unexpectedly playing.
-                _ = try? await client.action("Stop", service: device.transport)
+                if sentToReceiver { _ = try? await client.action("Stop", service: device.transport) }
             }
             throw error
         }
@@ -297,7 +314,7 @@ struct DLNAPlaybackState: Equatable {
         generation = UUID(); pollTask?.cancel(); pollTask = nil
         connectionCompletion = nil
         volumeTask?.cancel(); seekTask?.cancel(); selectedDevice = nil
-        connected = false; connecting = false; controlsBusy = false; state = DLNAPlaybackState(); status = ""; error = nil
+        connected = false; connecting = false; directPlayback = false; controlsBusy = false; state = DLNAPlaybackState(); status = ""; error = nil
         releaseMedia()
         let task = Task { [client] in
             await starting?.wait(); await previous?.value

@@ -96,7 +96,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     @Published private(set) var componentNotice: String?
     var playbackEngine: String { L10n.string(systemPlayback ? "系统播放" : mpvSession != nil ? "IINA 组件 · mpv" : "内置 VLC") }
     private var castTask: Task<Void, Never>?
-    private var pendingCastDevice: DLNADevice?
+    private var pendingCast: (device: DLNADevice, direct: Bool)?
     @Published private(set) var systemPlayback = false
     private var nativeVolume: Double = 1
     private var nativeMuted = false
@@ -104,7 +104,18 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     private var nativeSeekTask: Task<Void, Never>?
     private var pendingPiP = false
     @Published private(set) var airPlayPreparing = false
-    @Published private(set) var airPlayConnected = false
+    @Published private(set) var airPlayConnected = false {
+        didSet {
+            guard oldValue != airPlayConnected else { return }
+            if airPlayConnected {
+                airPlayActivity = ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "AirPlay 视频投屏")
+            } else if let airPlayActivity {
+                ProcessInfo.processInfo.endActivity(airPlayActivity)
+                self.airPlayActivity = nil
+            }
+        }
+    }
+    private var airPlayActivity: NSObjectProtocol?
     @Published private(set) var airPlayMessage: String?
     @Published private(set) var airPlayDiagnostic: String?
     private var airPlayToken = UUID()
@@ -430,17 +441,17 @@ enum LiveLayout: String, CaseIterable, Identifiable {
         }
     }
     func play(_ episode: Episode, headers: [String: String], position: Double = 0, isLive: Bool = false) {
-        let cast = dlna.selectedDevice
+        let cast = dlna.selectedDevice.map { (device: $0, direct: dlna.directPlayback) }
         let keepSystemOutput = systemPlayback && (videoSurface.externalPlaybackActive || videoSurface.pictureInPictureActive)
         stop(); systemPlayback = keepSystemOutput; error = nil; failure = nil; ready = false
-        pendingCastDevice = cast
+        pendingCast = cast
         begin(episode, headers: headers, position: position, isLive: isLive)
     }
     func playLive(_ episodes: [Episode], index: Int, headers: [String: String], onRoute: @escaping (Int) -> Void) {
-        let cast = dlna.selectedDevice
+        let cast = dlna.selectedDevice.map { (device: $0, direct: dlna.directPlayback) }
         let keepSystemOutput = systemPlayback && (videoSurface.externalPlaybackActive || videoSurface.pictureInPictureActive)
         stop(); systemPlayback = keepSystemOutput; error = nil; failure = nil
-        pendingCastDevice = cast
+        pendingCast = cast
         livePlan = LiveRoutePlan(episodes: episodes, startingAt: index)
         liveHeaders = headers; onLiveRoute = onRoute
         if let next = livePlan?.next() { startLiveRoute(next) }
@@ -456,7 +467,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
 
     private var canPrepareLiveBackup: Bool {
         !ready && !systemPlayback && !airPlayPreparing && !airPlayRouteSelected &&
-            !pendingPiP && pendingCastDevice == nil && dlna.selectedDevice == nil &&
+            !pendingPiP && pendingCast == nil && dlna.selectedDevice == nil &&
             liveHeaders.keys.allSatisfy { ["user-agent", "referer", "referrer"].contains($0.lowercased()) }
     }
 
@@ -855,9 +866,12 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     private func becameReady() {
         cancelLiveBackup()
         onReady?()
-        if let device = pendingCastDevice { pendingCastDevice = nil; cast(to: device) }
+        if let pendingCast {
+            self.pendingCast = nil
+            cast(to: pendingCast.device, direct: pendingCast.direct)
+        }
     }
-    func cast(to device: DLNADevice) {
+    func cast(to device: DLNADevice, direct: Bool = false) {
         guard ready, let request = currentRequest, let url = URL(string: request.episode.url), !videoSurface.externalPlaybackActive else { return }
         cancelAirPlayPreparation()
         let previous = castTask; previous?.cancel()
@@ -867,7 +881,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
             guard let self, self.generation == token, !Task.isCancelled else { return }
             do {
                 try await self.dlna.connect(to: device, source: url, headers: request.headers, title: request.episode.name,
-                                            position: request.isLive ? 0 : resume, paused: paused, isLive: request.isLive)
+                                            position: request.isLive ? 0 : resume, paused: paused, isLive: request.isLive, direct: direct)
                 guard self.generation == token, !Task.isCancelled else { return }
                 // Only mute the local decoder after the television confirms playback.
                 self.player.pause(); self.nativeSession?.pause(); self.mpvSession?.pause()
@@ -877,7 +891,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     func returnToLocal() {
         guard dlna.selectedDevice != nil else { return }
         let remote = dlna.hasPlayed ? dlna.state : nil
-        castTask?.cancel(); castTask = nil; pendingCastDevice = nil; dlna.disconnect()
+        castTask?.cancel(); castTask = nil; pendingCast = nil; dlna.disconnect()
         guard let request = currentRequest else { return }
         if request.isLive, remote != nil {
             clearAttempt(); begin(request.episode, headers: request.headers, isLive: true)
@@ -889,7 +903,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     }
     func stop() {
         dlna.stopSearch()
-        castTask?.cancel(); castTask = nil; pendingCastDevice = nil; dlna.disconnect()
+        castTask?.cancel(); castTask = nil; pendingCast = nil; dlna.disconnect()
         livePlan = nil; liveHeaders = [:]; onLiveRoute = nil
         pendingPiP = false
         clearAttempt()
@@ -934,6 +948,7 @@ enum LiveLayout: String, CaseIterable, Identifiable {
     }
     deinit {
         airPlayTimeout?.cancel(); airPlaySeekTimeout?.cancel()
+        if let airPlayActivity { ProcessInfo.processInfo.endActivity(airPlayActivity) }
         if let observer = airPlayFailureObserver { NotificationCenter.default.removeObserver(observer) }
         castTask?.cancel()
         clockTask?.cancel(); nativeSeekTask?.cancel()

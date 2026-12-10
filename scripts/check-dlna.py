@@ -3,10 +3,11 @@
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import html, json, platform, socket, subprocess, sys, threading, urllib.request
+from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 root = Path(__file__).resolve().parent.parent
-state = dict(mode="STOPPED", position=0, volume=37, muted=False, uri="", reads=0, stops=0)
+state = dict(mode="STOPPED", position=0, volume=37, muted=False, uri="", reads=0, direct_reads=0, stops=0)
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_): pass
     def reply(self, data, mime="text/xml", code=200, extra=None):
@@ -51,10 +52,15 @@ class Handler(BaseHTTPRequestHandler):
         if action == "SetAVTransportURI": state.update(uri=args["CurrentURI"], mode="STOPPED", position=0)
         elif action == "Play":
             try:
-                req = urllib.request.Request(state["uri"], headers={"Range": "bytes=0-63"})
+                target = urlsplit(state["uri"])
+                direct = target.netloc == "media.fixture.invalid"
+                # Resolve the synthetic public hostname inside the receiver fixture only.
+                address = target._replace(netloc=f"127.0.0.1:{self.server.server_port}").geturl() if direct else state["uri"]
+                req = urllib.request.Request(address, headers={"Range": "bytes=0-63"})
                 with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5) as reply:
                     if len(reply.read()) != 64: raise ValueError("range failed")
                 state["reads"] += 1; state["mode"] = "PLAYING"
+                if direct: state["direct_reads"] += 1
             except Exception: return self.reply("<Envelope><UPnPError><errorCode>714</errorCode></UPnPError></Envelope>", code=500)
         elif action == "Pause": state["mode"] = "PAUSED_PLAYBACK"
         elif action == "Stop": state["mode"] = "STOPPED"; state["stops"] += 1

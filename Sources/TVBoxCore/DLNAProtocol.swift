@@ -68,6 +68,17 @@ private final class DLNAXMLReader: NSObject, XMLParserDelegate {
 }
 
 public enum DLNAProtocol {
+    /// Only use the receiver's direct connection for recognized network media
+    /// that does not need request headers or a Mac-hosted proxy.
+    public static func canCastDirectly(_ url: URL, headers: [String: String]) -> Bool {
+        guard headers.isEmpty, ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              url.user == nil, url.password == nil,
+              let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+              host.contains("."), !host.hasSuffix(".local"), !host.hasSuffix(".localhost"),
+              !LANIPv4.isLocal(host), !host.hasPrefix("0.") else { return false }
+        return ["mp4", "m4v", "mov", "m3u8", "ts", "mkv", "mp3", "aac"].contains(url.pathExtension.lowercased())
+    }
+
     public static func xml(_ data: Data) throws -> DLNAXMLNode {
         guard data.count <= 1024 * 1024 else { throw TVError.message("电视返回的数据过大。") }
         let reader = DLNAXMLReader(), parser = XMLParser(data: data)

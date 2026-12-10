@@ -491,3 +491,10 @@
 "第 %@ 集" = "Episode %@";
 "%@ 个版本" = "%@ versions";
 "这集的播放地址已失效，请选择其他线路或版本。" = "This episode’s link has expired. Choose another source or version.";
+"电视直连（可合盖）" = "Play directly on TV (lid can close)";
+"开启后选择电视。支持无需额外请求头的 MP4、HLS 等直链。电视开始播放后可以合盖，自动换集需 Mac 保持唤醒。" = "Turn on direct playback, then select your TV. It supports MP4 and HLS links that require no custom headers. Close the lid once playback starts. Keep your Mac awake to play the next episode automatically.";
+"电视正在直连播放，可以合盖。" = "The TV is playing directly. You can close the lid.";
+"DLNA · 电视直连" = "DLNA · Direct playback";
+"此片源需要 Mac 中转。请关闭电视直连，或换一个电视可直接访问的片源。" = "This source needs your Mac to relay the video. Turn off direct playback or choose a source your TV can open.";
+"电视无法直连此片源。请关闭电视直连重试，或换一个片源。" = "The TV couldn’t play this source directly. Turn off direct playback and retry, or switch sources.";
+"AirPlay 需要 Mac 保持唤醒。合盖时，请接电并使用外接显示器、键盘和鼠标。" = "AirPlay needs your Mac to stay awake. To close the lid, connect your Mac to power and use an external display, keyboard, and mouse.";
